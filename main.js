@@ -1,59 +1,3 @@
-// ── Direct Link Configuration (Monetag) ──
-const MONETAG_DIRECT_LINK = 'https://omg10.com/4/11542046';
-const MONETAG_EXPORT_DIRECT_LINK = 'https://omg10.com/4/11584190';
-
-// Auto-Detect Click Ad (Direct link moved from download button)
-function handleAutoDetectAd() {
-  if (MONETAG_DIRECT_LINK) {
-    try {
-      window.open(MONETAG_DIRECT_LINK, '_blank');
-    } catch (e) {
-      console.error('Failed to open Monetag direct link on auto-detect:', e);
-    }
-  }
-}
-window.handleAutoDetectAd = handleAutoDetectAd;
-
-// Download Ad (Used by Video download)
-function handleDownloadAd() {
-  if (MONETAG_DIRECT_LINK) {
-    try {
-      window.open(MONETAG_DIRECT_LINK, '_blank');
-    } catch (e) {
-      console.error('Failed to open Monetag direct link:', e);
-    }
-  }
-}
-window.handleDownloadAd = handleDownloadAd;
-
-function handleExportAd() {
-  // Open Monetag Export Direct Link
-  if (MONETAG_EXPORT_DIRECT_LINK) {
-    try {
-      window.open(MONETAG_EXPORT_DIRECT_LINK, '_blank');
-    } catch (e) {
-      console.error('Failed to open Monetag export direct link:', e);
-    }
-  }
-}
-window.handleExportAd = handleExportAd;
-
-// ── Monetag OnClick Popunder Tag Loader ──
-let isMonetagLoaded = false;
-function loadMonetagPopunder() {
-  if (isMonetagLoaded) return;
-  isMonetagLoaded = true;
-  try {
-    (function (s) {
-      s.dataset.zone = '11558621';
-      s.src = 'https://al5sm.com/tag.min.js';
-    })([document.documentElement, document.body].filter(Boolean).pop().appendChild(document.createElement('script')));
-  } catch (e) {
-    console.error('Failed to load Monetag popunder script:', e);
-  }
-}
-window.loadMonetagPopunder = loadMonetagPopunder;
-
 // ── 1. Engine Core (alphaMap, blendModes, geometry, tuner) ──
 function calculateAlphaMap(bgCaptureImageData) {
   const { width, height, data } = bgCaptureImageData;
@@ -125,11 +69,19 @@ function resolveBox(base, width, height, opts = {}) {
   return { size, x, y, width: size, height: size };
 }
 
-function buildAlpha(bgImg, roi, wm, gain) {
+function pickTemplateImage(bgSource, size) {
+  if (bgSource && bgSource.bg48 && bgSource.bg96) {
+    return size <= 48 ? bgSource.bg48 : bgSource.bg96;
+  }
+  return bgSource;
+}
+
+function buildAlpha(bgSource, roi, wm, gain) {
   const count = roi.width * roi.height;
   const alphaMap = new Float32Array(count);
   const offX = wm.x - roi.x;
   const offY = wm.y - roi.y;
+  const bgImg = pickTemplateImage(bgSource, wm.size);
 
   const c = document.createElement('canvas');
   c.width = wm.size; c.height = wm.size;
@@ -151,10 +103,10 @@ function buildAlpha(bgImg, roi, wm, gain) {
   return alphaMap;
 }
 
-function cleanFrame(bgImg, imageData, width, height, base, opts = {}) {
+function cleanFrame(bgSource, imageData, width, height, base, opts = {}) {
   const wm = resolveBox(base, width, height, opts);
   const roi = getRoi(width, height, wm);
-  const alpha = buildAlpha(bgImg, roi, wm, opts.gain ?? 1);
+  const alpha = buildAlpha(bgSource, roi, wm, opts.gain ?? 1);
   removeWatermark(imageData, alpha, {
     x: roi.x, y: roi.y, width: roi.width, height: roi.height,
   });
@@ -336,13 +288,24 @@ class VideoWatermarkEngine {
     const {
       ALL_FORMATS, BlobSource, BufferTarget, CanvasSource,
       EncodedAudioPacketSource, EncodedPacketSink, Input,
-      Mp4OutputFormat, Output, QUALITY_HIGH, VideoSampleSink, canEncodeVideo,
+      Mp4OutputFormat, WebMOutputFormat, Output, QUALITY_HIGH, VideoSampleSink, canEncodeVideo,
     } = mb;
 
-    if (canEncodeVideo && !(await canEncodeVideo('avc'))) {
-      throw new Error(
-        'Your browser cannot encode H.264 video locally. Please try Chrome or Edge desktop.'
-      );
+    let useWebM = false;
+    let videoCodec = 'avc';
+    if (canEncodeVideo) {
+      const canAvc = await canEncodeVideo('avc').catch(() => false);
+      if (!canAvc) {
+        const canVp9 = await canEncodeVideo('vp9').catch(() => false);
+        if (canVp9 && WebMOutputFormat) {
+          useWebM = true;
+          videoCodec = 'vp9';
+        } else {
+          throw new Error(
+            'Your browser cannot encode H.264 or VP9 video locally via WebCodecs. Please use Chrome or Edge desktop.'
+          );
+        }
+      }
     }
 
     const originalUrl = URL.createObjectURL(file);
@@ -362,22 +325,25 @@ class VideoWatermarkEngine {
     let frameRate = 30;
     try {
       const stats = await videoTrack.computePacketStats(120);
-      if (stats?.averagePacketRate) frameRate = Math.round(stats.averagePacketRate);
+      if (stats?.averagePacketRate && Number.isFinite(stats.averagePacketRate)) {
+        frameRate = Math.max(1, Math.round(stats.averagePacketRate));
+      }
     } catch { }
 
     const base = opts.mode === 'gemini' ? getWatermarkInfo(width, height) : this.getVeoWatermark(width, height);
     const wm = resolveBox(base, width, height, opts);
     const roi = getRoi(width, height, wm);
-    const alpha = buildAlpha(this.engine.bg96, roi, wm, gain);
+    const alpha = buildAlpha(this.engine, roi, wm, gain);
     const region = { x: 0, y: 0, width: roi.width, height: roi.height };
 
     const canvas = Object.assign(document.createElement('canvas'), { width, height });
     const ctx = canvas.getContext('2d', { willReadFrequently: true });
 
+    const outputFormat = useWebM ? new WebMOutputFormat() : new Mp4OutputFormat();
     const target = new BufferTarget();
-    const output = new Output({ format: new Mp4OutputFormat(), target });
+    const output = new Output({ format: outputFormat, target });
     const videoSource = new CanvasSource(canvas, {
-      codec: 'avc',
+      codec: videoCodec,
       bitrate: QUALITY_HIGH,
       keyFrameInterval: 2,
       sizeChangeBehavior: 'passThrough',
@@ -392,7 +358,11 @@ class VideoWatermarkEngine {
       if (audioTrack) {
         const audioCodec = await audioTrack.getCodec();
         audioDecoderConfig = await audioTrack.getDecoderConfig().catch(() => null);
-        if (audioCodec && audioDecoderConfig) {
+        const supportedAudio = typeof outputFormat.getSupportedAudioCodecs === 'function'
+          ? outputFormat.getSupportedAudioCodecs()
+          : null;
+        const isCodecCompatible = !supportedAudio || !audioCodec || supportedAudio.includes(audioCodec);
+        if (audioCodec && audioDecoderConfig && isCodecCompatible) {
           audioSource = new EncodedAudioPacketSource(audioCodec);
           output.addAudioTrack(audioSource);
         }
@@ -467,15 +437,17 @@ class VideoWatermarkEngine {
       throw new Error('Video export produced no output.');
     }
 
-    const blob = new Blob([target.buffer], { type: 'video/mp4' });
+    const ext = useWebM ? 'webm' : 'mp4';
+    const mime = useWebM ? 'video/webm' : 'video/mp4';
+    const blob = new Blob([target.buffer], { type: mime });
     onProgress({ progress: 1 });
 
     return {
       blob,
       url: URL.createObjectURL(blob),
       originalUrl,
-      ext: 'mp4',
-      mime: 'video/mp4',
+      ext,
+      mime,
       width,
       height,
     };
@@ -501,6 +473,21 @@ const VIDEO_PRESETS = {
 function getAdaptiveImagePreset(presetKey, width = 1536, height = 1536) {
   if (presetKey === 'classic') {
     return { gain: 1.0, offsetX: 0, offsetY: 0, sizeScale: 1.0 };
+  }
+  if (presetKey === 'flow') {
+    const imgBase = getWatermarkInfo(width, height);
+    const minDim = Math.min(width, height || width);
+    const veoSize = Math.max(24, Math.min(Math.round(minDim / 15), minDim));
+    const veoMargin = Math.round(minDim / 10);
+    const veoX = Math.max(0, width - veoMargin - veoSize);
+    const veoY = Math.max(0, height - veoMargin - veoSize);
+    const scale = Math.max(0.5, Math.min(2.5, Math.round((veoSize / imgBase.size) * 100) / 100));
+    return {
+      gain: 0.6,
+      offsetX: veoX - imgBase.x,
+      offsetY: veoY - imgBase.y,
+      sizeScale: scale
+    };
   }
   const minDim = Math.min(width, height || width);
   const scaleRatio = Math.max(0.25, Math.min(1.5, minDim / 1536));
@@ -980,6 +967,7 @@ function detectVideoWatermarkCandidate(imageData, width, height, bgImg) {
     return {
       matchFound: refinedScore >= 0.08,
       score: Math.min(1.0, refinedScore),
+      presetKey: bestMatch.layout.presetKey,
       name: `${bestMatch.layout.name} (${refinedSize}px)`,
       offsetX: refinedX - baseX,
       offsetY: refinedY - baseY,
@@ -1119,22 +1107,370 @@ function initTabs() {
   });
 }
 
+// ── 5. Shared UI, ZIP & Interactive Preview Helpers ──
+function escapeHtml(str) {
+  return String(str)
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
+function replaceExt(filename, newExt) {
+  const cleanName = String(filename || 'output').replace(/\.[^.]+$/, '');
+  return `clean_${cleanName}.${newExt}`;
+}
+
+function triggerDownload(url, filename) {
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = filename;
+  document.body.appendChild(a);
+  a.click();
+  document.body.removeChild(a);
+}
+
+function showToast(message, type = 'info') {
+  let container = document.getElementById('app-toast-container');
+  if (!container) {
+    container = document.createElement('div');
+    container.id = 'app-toast-container';
+    container.className = 'toast-container';
+    document.body.appendChild(container);
+  }
+  const toast = document.createElement('div');
+  toast.className = `app-toast toast-${type}`;
+  toast.textContent = message;
+  container.appendChild(toast);
+  setTimeout(() => {
+    toast.classList.add('fade-out');
+    setTimeout(() => toast.remove(), 250);
+  }, 4200);
+}
+
+// Pure-JS CRC32 & Store-mode ZIP builder (zero external dependencies)
+const CRC32_TABLE = (() => {
+  const table = new Uint32Array(256);
+  for (let i = 0; i < 256; i++) {
+    let c = i;
+    for (let k = 0; k < 8; k++) {
+      c = (c & 1) ? (0xedb88320 ^ (c >>> 1)) : (c >>> 1);
+    }
+    table[i] = c >>> 0;
+  }
+  return table;
+})();
+
+function crc32(bytes) {
+  let crc = 0xffffffff;
+  for (let i = 0; i < bytes.length; i++) {
+    crc = CRC32_TABLE[(crc ^ bytes[i]) & 0xff] ^ (crc >>> 8);
+  }
+  return (crc ^ 0xffffffff) >>> 0;
+}
+
+async function createZipBlob(entries) {
+  const encoder = new TextEncoder();
+  const localParts = [];
+  const centralParts = [];
+  let offset = 0;
+
+  const now = new Date();
+  const dosTime = ((now.getHours() & 0x1f) << 11) | ((now.getMinutes() & 0x3f) << 5) | ((now.getSeconds() >> 1) & 0x1f);
+  const dosDate = (((Math.max(1980, now.getFullYear()) - 1980) & 0x7f) << 9) | (((now.getMonth() + 1) & 0x0f) << 5) | (now.getDate() & 0x1f);
+
+  const usedNames = new Map();
+  for (const entry of entries) {
+    let name = entry.name || 'file';
+    if (usedNames.has(name)) {
+      const count = usedNames.get(name) + 1;
+      usedNames.set(name, count);
+      const dot = name.lastIndexOf('.');
+      name = dot > 0 ? `${name.slice(0, dot)}_${count}${name.slice(dot)}` : `${name}_${count}`;
+    } else {
+      usedNames.set(name, 1);
+    }
+
+    const nameBytes = encoder.encode(name);
+    const dataBytes = entry.blob instanceof Uint8Array
+      ? entry.blob
+      : new Uint8Array(await entry.blob.arrayBuffer());
+    const crc = crc32(dataBytes);
+    const size = dataBytes.length;
+
+    // Local file header (30 bytes + name)
+    const lfh = new Uint8Array(30 + nameBytes.length);
+    const lv = new DataView(lfh.buffer);
+    lv.setUint32(0, 0x04034b50, true);
+    lv.setUint16(4, 20, true); // version needed
+    lv.setUint16(6, 0x0800, true); // UTF-8
+    lv.setUint16(8, 0, true); // store (no compression)
+    lv.setUint16(10, dosTime, true);
+    lv.setUint16(12, dosDate, true);
+    lv.setUint32(14, crc, true);
+    lv.setUint32(18, size, true);
+    lv.setUint32(22, size, true);
+    lv.setUint16(26, nameBytes.length, true);
+    lv.setUint16(28, 0, true);
+    lfh.set(nameBytes, 30);
+
+    localParts.push(lfh, dataBytes);
+
+    // Central directory header (46 bytes + name)
+    const cdh = new Uint8Array(46 + nameBytes.length);
+    const cv = new DataView(cdh.buffer);
+    cv.setUint32(0, 0x02014b50, true);
+    cv.setUint16(4, 20, true);
+    cv.setUint16(6, 20, true);
+    cv.setUint16(8, 0x0800, true);
+    cv.setUint16(10, 0, true);
+    cv.setUint16(12, dosTime, true);
+    cv.setUint16(14, dosDate, true);
+    cv.setUint32(16, crc, true);
+    cv.setUint32(20, size, true);
+    cv.setUint32(24, size, true);
+    cv.setUint16(28, nameBytes.length, true);
+    cv.setUint16(30, 0, true);
+    cv.setUint16(32, 0, true);
+    cv.setUint16(34, 0, true);
+    cv.setUint16(36, 0, true);
+    cv.setUint32(38, 0, true);
+    cv.setUint32(42, offset, true);
+    cdh.set(nameBytes, 46);
+
+    centralParts.push(cdh);
+    offset += lfh.length + size;
+  }
+
+  let cdSize = 0;
+  for (const part of centralParts) cdSize += part.length;
+
+  const eocd = new Uint8Array(22);
+  const ev = new DataView(eocd.buffer);
+  ev.setUint32(0, 0x06054b50, true);
+  ev.setUint16(4, 0, true);
+  ev.setUint16(6, 0, true);
+  ev.setUint16(8, entries.length, true);
+  ev.setUint16(10, entries.length, true);
+  ev.setUint32(12, cdSize, true);
+  ev.setUint32(16, offset, true);
+  ev.setUint16(20, 0, true);
+
+  return new Blob([...localParts, ...centralParts, eocd], { type: 'application/zip' });
+}
+
+function initCompareStage(prefix) {
+  const stage = document.getElementById(`${prefix}-compare-stage`);
+  const afterPane = document.getElementById(`${prefix}-after-pane`);
+  const divider = document.getElementById(`${prefix}-compare-divider`);
+  const viewBtns = document.querySelectorAll(`.view-mode-btn[data-panel="${prefix}"]`);
+  if (!stage || !afterPane || !divider) return { setPercent: () => {} };
+
+  let splitPct = 50;
+  let mode = 'split';
+
+  function applySplit(pct) {
+    splitPct = Math.max(2, Math.min(98, pct));
+    stage.style.setProperty('--split-pos', `${splitPct}%`);
+    divider.setAttribute('aria-valuenow', String(Math.round(splitPct)));
+  }
+
+  function setMode(nextMode) {
+    mode = nextMode;
+    stage.setAttribute('data-view', mode);
+    viewBtns.forEach(b => b.classList.toggle('active', b.dataset.view === mode));
+    if (mode === 'split') applySplit(splitPct);
+  }
+
+  viewBtns.forEach(btn => {
+    btn.addEventListener('click', () => setMode(btn.dataset.view || 'split'));
+  });
+
+  let dragging = false;
+  const updateFromClientX = (clientX) => {
+    const rect = stage.getBoundingClientRect();
+    if (!rect.width) return;
+    const pct = ((clientX - rect.left) / rect.width) * 100;
+    applySplit(pct);
+  };
+
+  divider.addEventListener('pointerdown', (e) => {
+    if (mode !== 'split') return;
+    dragging = true;
+    divider.setPointerCapture?.(e.pointerId);
+    updateFromClientX(e.clientX);
+    e.preventDefault();
+  });
+
+  stage.addEventListener('pointerdown', (e) => {
+    if (mode !== 'split') return;
+    dragging = true;
+    updateFromClientX(e.clientX);
+  });
+
+  window.addEventListener('pointermove', (e) => {
+    if (!dragging || mode !== 'split') return;
+    updateFromClientX(e.clientX);
+  });
+
+  window.addEventListener('pointerup', () => {
+    dragging = false;
+  });
+
+  divider.addEventListener('keydown', (e) => {
+    if (mode !== 'split') return;
+    if (e.key === 'ArrowLeft') { applySplit(splitPct - 3); e.preventDefault(); }
+    if (e.key === 'ArrowRight') { applySplit(splitPct + 3); e.preventDefault(); }
+  });
+
+  applySplit(50);
+  setMode('split');
+  return { setPercent: applySplit, setMode };
+}
+
+function renderLivePreview({
+  beforeCanvas,
+  mainCanvas,
+  zoomCanvas,
+  zoomCleanedCanvas,
+  frame,
+  base,
+  settings,
+  bgSource,
+  originalBitmap,
+  showBox = true
+}) {
+  if (!frame || !mainCanvas || !bgSource) return;
+  const { width, height, imageData } = frame;
+
+  const offscreen = document.createElement('canvas');
+  offscreen.width = width;
+  offscreen.height = height;
+
+  const copy = new ImageData(new Uint8ClampedArray(imageData.data), width, height);
+  const { wm, roi } = cleanFrame(bgSource, copy, width, height, base, settings);
+  offscreen.getContext('2d').putImageData(copy, 0, 0);
+
+  const maxW = 540;
+  const scale = Math.min(1, maxW / width);
+  const dispW = Math.max(1, Math.round(width * scale));
+  const dispH = Math.max(1, Math.round(height * scale));
+
+  if (beforeCanvas && originalBitmap) {
+    beforeCanvas.width = dispW;
+    beforeCanvas.height = dispH;
+    const bctx = beforeCanvas.getContext('2d');
+    bctx.drawImage(originalBitmap, 0, 0, dispW, dispH);
+    if (showBox) {
+      bctx.strokeStyle = '#60a5fa';
+      bctx.lineWidth = 2;
+      bctx.strokeRect(wm.x * scale, wm.y * scale, wm.width * scale, wm.height * scale);
+    }
+  }
+
+  mainCanvas.width = dispW;
+  mainCanvas.height = dispH;
+  const mctx = mainCanvas.getContext('2d');
+  mctx.drawImage(offscreen, 0, 0, dispW, dispH);
+  if (showBox) {
+    mctx.strokeStyle = '#34d399';
+    mctx.lineWidth = 2;
+    mctx.strokeRect(wm.x * scale, wm.y * scale, wm.width * scale, wm.height * scale);
+  }
+
+  if (zoomCanvas && originalBitmap) {
+    const zctx = zoomCanvas.getContext('2d');
+    zctx.imageSmoothingEnabled = false;
+    zctx.clearRect(0, 0, zoomCanvas.width, zoomCanvas.height);
+    zctx.drawImage(originalBitmap, roi.x, roi.y, roi.width, roi.height, 0, 0, zoomCanvas.width, zoomCanvas.height);
+    if (showBox) {
+      const sx = zoomCanvas.width / roi.width;
+      const sy = zoomCanvas.height / roi.height;
+      zctx.strokeStyle = '#60a5fa';
+      zctx.lineWidth = 2;
+      zctx.strokeRect((wm.x - roi.x) * sx, (wm.y - roi.y) * sy, wm.width * sx, wm.height * sy);
+    }
+  }
+
+  if (zoomCleanedCanvas) {
+    const zctx = zoomCleanedCanvas.getContext('2d');
+    zctx.imageSmoothingEnabled = false;
+    zctx.clearRect(0, 0, zoomCleanedCanvas.width, zoomCleanedCanvas.height);
+    zctx.drawImage(offscreen, roi.x, roi.y, roi.width, roi.height, 0, 0, zoomCleanedCanvas.width, zoomCleanedCanvas.height);
+    if (showBox) {
+      const sx = zoomCleanedCanvas.width / roi.width;
+      const sy = zoomCleanedCanvas.height / roi.height;
+      zctx.strokeStyle = '#34d399';
+      zctx.lineWidth = 2;
+      zctx.strokeRect((wm.x - roi.x) * sx, (wm.y - roi.y) * sy, wm.width * sx, wm.height * sy);
+    }
+  }
+}
+
+// Cross-tab file drop bridge
+let queueImageFilesExternal = null;
+let queueVideoFilesExternal = null;
+
+function routeDroppedFiles(fileList, preferredTab) {
+  const files = Array.from(fileList || []);
+  if (!files.length) return;
+
+  const images = files.filter(f => f.type.startsWith('image/') || /\.(png|jpe?g|webp)$/i.test(f.name));
+  const videos = files.filter(f => f.type.startsWith('video/') || /\.(mp4|mov|webm)$/i.test(f.name));
+
+  if (!images.length && !videos.length) {
+    showToast('Unsupported file format. Please upload PNG, JPG, WebP, MP4, MOV, or WebM.', 'error');
+    return;
+  }
+
+  if (preferredTab === 'image') {
+    if (images.length && queueImageFilesExternal) queueImageFilesExternal(images);
+    if (videos.length && queueVideoFilesExternal) {
+      queueVideoFilesExternal(videos);
+      if (!images.length) {
+        document.getElementById('tab-video')?.click();
+        showToast(`Switched to Video Remover for ${videos.length} video file(s).`, 'info');
+      } else {
+        showToast(`Queued ${images.length} image(s) and ${videos.length} video(s) in their tabs.`, 'info');
+      }
+    }
+  } else {
+    if (videos.length && queueVideoFilesExternal) queueVideoFilesExternal(videos);
+    if (images.length && queueImageFilesExternal) {
+      queueImageFilesExternal(images);
+      if (!videos.length) {
+        document.getElementById('tab-image')?.click();
+        showToast(`Switched to Image Remover for ${images.length} image file(s).`, 'info');
+      } else {
+        showToast(`Queued ${videos.length} video(s) and ${images.length} image(s) in their tabs.`, 'info');
+      }
+    }
+  }
+}
+
 function initImageRemover() {
   const dropzone = document.getElementById('img-dropzone');
   const fileInput = document.getElementById('img-input');
   const resultsArea = document.getElementById('img-results');
+  const statusContainer = document.getElementById('img-status');
+  const progressBar = document.getElementById('img-progress-bar');
+  const progressText = document.getElementById('img-progress-text');
 
-  const stagingCard = document.getElementById('img-staging-card');
-  const stagingPreview = document.getElementById('img-staging-preview');
-  const stagingFilename = document.getElementById('img-staging-filename');
-  const stagingDims = document.getElementById('img-staging-dims');
-  const btnAutoDetect = document.getElementById('btn-img-auto-detect');
-  const btnChangeFile = document.getElementById('btn-img-change-file');
+  const batchBar = document.getElementById('img-batch-bar');
+  const batchCount = document.getElementById('img-batch-count');
+  const queueList = document.getElementById('img-queue-list');
+  const chkSyncAll = document.getElementById('chk-img-sync-all');
+  const btnAddMore = document.getElementById('btn-img-add-more');
+  const btnClearAll = document.getElementById('btn-img-clear-all');
 
   const tunerContainer = document.getElementById('img-tuner-container');
+  const activeNameEl = document.getElementById('img-active-name');
+  const beforeCanvas = document.getElementById('img-before-canvas');
   const mainCanvas = document.getElementById('img-main-canvas');
   const zoomCanvas = document.getElementById('img-zoom-canvas');
   const zoomCleanedCanvas = document.getElementById('img-zoom-cleaned-canvas');
+  const chkGuideBox = document.getElementById('chk-img-guide-box');
 
   const sliderGain = document.getElementById('slider-img-gain');
   const sliderScale = document.getElementById('slider-img-scale');
@@ -1146,29 +1482,33 @@ function initImageRemover() {
   const lblOffsetX = document.getElementById('lbl-img-offset-x');
   const lblOffsetY = document.getElementById('lbl-img-offset-y');
 
+  const btnRedetect = document.getElementById('btn-img-redetect');
   const btnResetSliders = document.getElementById('btn-img-reset-sliders');
   const btnExport = document.getElementById('btn-img-export');
+  const btnProcessAll = document.getElementById('btn-img-process-all');
+  const processCountEl = document.getElementById('img-process-count');
+  const btnDownloadZip = document.getElementById('btn-img-download-zip');
 
   if (!dropzone || !fileInput) return;
 
-  let currentFile = null;
-  let currentPreviewFrame = null;
-  let currentBase = null;
-  let currentOriginalBitmap = null;
-  let currentDetected = null;
-  let isProcessing = false;
+  initCompareStage('img');
 
-  const currentSettings = { gain: 0.6, offsetX: -128, offsetY: -128, sizeScale: 1 };
+  let queue = [];
+  let activeId = null;
+  let isBusy = false;
+  let nextId = 1;
 
-  function setDropzoneLoading(loading, message = 'Processing image...') {
-    isProcessing = loading;
+  const getActiveItem = () => queue.find(item => item.id === activeId) || null;
+
+  function setDropzoneLoading(loading, message = 'Analyzing images...') {
+    isBusy = loading;
     if (loading) {
       dropzone.classList.add('loading');
       dropzone.innerHTML = `
         <div class="dropzone-loader">
           <div class="dropzone-spinner"></div>
-          <p class="dropzone-title text-indigo-600">${message}</p>
-          <p class="dropzone-sub">Please wait, analyzing watermark...</p>
+          <p class="dropzone-title">${escapeHtml(message)}</p>
+          <p class="dropzone-sub">Running client-side watermark detection...</p>
         </div>
       `;
     } else {
@@ -1177,102 +1517,265 @@ function initImageRemover() {
         <div class="dropzone-icon">
           <iconify-icon icon="ph:upload-simple-bold"></iconify-icon>
         </div>
-        <p class="dropzone-title">Upload or drag your Gemini Image</p>
-        <p class="dropzone-sub">Supports PNG, JPG, WebP</p>
+        <p class="dropzone-title">Drop or select Gemini &amp; Google Flow Images</p>
+        <p class="dropzone-sub">Supports PNG, JPG, WebP • Single or Batch Upload • 100% Client-Side</p>
       `;
     }
   }
 
-  function updateSliderLabels() {
-    if (lblGain) lblGain.textContent = `${currentSettings.gain.toFixed(2)}x`;
-    if (lblScale) lblScale.textContent = `${currentSettings.sizeScale.toFixed(2)}x`;
-    if (lblOffsetX) lblOffsetX.textContent = `${currentSettings.offsetX}px`;
-    if (lblOffsetY) lblOffsetY.textContent = `${currentSettings.offsetY}px`;
+  function updateSliderLabels(settings) {
+    if (lblGain) lblGain.textContent = `${settings.gain.toFixed(2)}x`;
+    if (lblScale) lblScale.textContent = `${settings.sizeScale.toFixed(2)}x`;
+    if (lblOffsetX) lblOffsetX.textContent = `${settings.offsetX}px`;
+    if (lblOffsetY) lblOffsetY.textContent = `${settings.offsetY}px`;
   }
 
-  function updateDetectBadge() {
+  function updateDetectBadge(item) {
     const badgeEl = document.getElementById('img-detect-badge');
     if (!badgeEl) return;
-    if (currentDetected) {
-      if (currentDetected.matchFound) {
-        badgeEl.className = 'detect-badge';
-        badgeEl.innerHTML = `<iconify-icon icon="ph:scan" width="16" style="color: #6366f1;"></iconify-icon> <span>Auto-Detected: <strong>${currentDetected.name}</strong> (${Math.round(currentDetected.score * 100)}% match)</span>`;
-        badgeEl.classList.remove('hidden');
-      } else {
-        badgeEl.className = 'detect-badge warning';
-        badgeEl.innerHTML = `<iconify-icon icon="ph:info" width="16" style="color: #d97706;"></iconify-icon> <span>Standard Preset Applied (${currentDetected.name})</span>`;
-        badgeEl.classList.remove('hidden');
-      }
-    } else {
+    if (!item || !item.detected) {
       badgeEl.classList.add('hidden');
+      return;
+    }
+    if (item.detected.matchFound) {
+      badgeEl.className = 'detect-badge';
+      badgeEl.innerHTML = `<iconify-icon icon="ph:scan" width="16"></iconify-icon> <span>Auto-Detected: <strong>${escapeHtml(item.detected.name)}</strong> (${Math.round(item.detected.score * 100)}% match)</span>`;
+    } else {
+      badgeEl.className = 'detect-badge warning';
+      badgeEl.innerHTML = `<iconify-icon icon="ph:info" width="16"></iconify-icon> <span>Preset Applied (${escapeHtml(item.detected.name)})</span>`;
+    }
+    badgeEl.classList.remove('hidden');
+  }
+
+  function syncActionButtons() {
+    const count = queue.length;
+    const isBatch = count > 1;
+    const cleanedCount = queue.filter(i => i.status === 'done' && i.resultBlob).length;
+
+    btnExport?.classList.toggle('hidden', isBatch);
+    btnProcessAll?.classList.toggle('hidden', !isBatch);
+    if (processCountEl) processCountEl.textContent = String(count);
+    btnDownloadZip?.classList.toggle('hidden', !(isBatch && cleanedCount > 0));
+    if (btnDownloadZip && cleanedCount > 0) {
+      btnDownloadZip.innerHTML = `<iconify-icon icon="ph:file-zip-bold"></iconify-icon> Download All as ZIP (${cleanedCount})`;
     }
   }
 
-  function applyAutoSettings() {
-    const w = currentPreviewFrame ? currentPreviewFrame.width : 1536;
-    const h = currentPreviewFrame ? currentPreviewFrame.height : 1536;
-
-    let p;
-    if (currentDetected) {
-      p = {
-        gain: currentDetected.gain,
-        offsetX: currentDetected.offsetX,
-        offsetY: currentDetected.offsetY,
-        sizeScale: currentDetected.sizeScale
-      };
-    } else {
-      p = getAdaptiveImagePreset('new', w, h);
+  function renderQueueList() {
+    if (!batchBar || !queueList) return;
+    if (!queue.length) {
+      batchBar.classList.add('hidden');
+      queueList.innerHTML = '';
+      syncActionButtons();
+      return;
     }
-    Object.assign(currentSettings, p);
+
+    batchBar.classList.remove('hidden');
+    if (batchCount) {
+      const doneCount = queue.filter(i => i.status === 'done').length;
+      batchCount.textContent = doneCount > 0
+        ? `Queue (${queue.length} ${queue.length === 1 ? 'image' : 'images'} • ${doneCount} cleaned)`
+        : `Queue (${queue.length} ${queue.length === 1 ? 'image' : 'images'})`;
+    }
+
+    queueList.innerHTML = queue.map(item => {
+      const isActive = item.id === activeId;
+      const statusLabel = item.status === 'done'
+        ? '<span class="q-status q-done">Cleaned</span>'
+        : item.status === 'processing'
+          ? '<span class="q-status q-proc">Cleaning...</span>'
+          : item.status === 'error'
+            ? '<span class="q-status q-err">Error</span>'
+            : '<span class="q-status q-ready">Ready</span>';
+
+      const dlBtn = item.status === 'done' && item.resultUrl
+        ? `<button type="button" class="q-btn q-btn-dl" data-dl-id="${item.id}" title="Download cleaned image"><iconify-icon icon="ph:download-simple-bold" width="14"></iconify-icon></button>`
+        : '';
+
+      return `
+        <div class="queue-item ${isActive ? 'active' : ''}" data-item-id="${item.id}">
+          <img class="queue-thumb" src="${item.originalUrl}" alt="" />
+          <div class="queue-meta">
+            <div class="queue-name" title="${escapeHtml(item.name)}">${escapeHtml(item.name)}</div>
+            <div class="queue-sub">${item.width}×${item.height} • ${statusLabel}</div>
+          </div>
+          <div class="queue-item-actions">
+            ${dlBtn}
+            <button type="button" class="q-btn q-btn-rm" data-rm-id="${item.id}" title="Remove from queue"><iconify-icon icon="ph:x-bold" width="13"></iconify-icon></button>
+          </div>
+        </div>
+      `;
+    }).join('');
+
+    queueList.querySelectorAll('.queue-item').forEach(el => {
+      el.addEventListener('click', (e) => {
+        if (e.target.closest('button')) return;
+        const id = Number(el.dataset.itemId);
+        selectItem(id);
+      });
+    });
+
+    queueList.querySelectorAll('[data-dl-id]').forEach(btn => {
+      btn.addEventListener('click', (e) => {
+        e.stopPropagation();
+        const item = queue.find(i => i.id === Number(btn.dataset.dlId));
+        if (item?.resultUrl) triggerDownload(item.resultUrl, item.outputName);
+      });
+    });
+
+    queueList.querySelectorAll('[data-rm-id]').forEach(btn => {
+      btn.addEventListener('click', (e) => {
+        e.stopPropagation();
+        removeItem(Number(btn.dataset.rmId));
+      });
+    });
+
+    syncActionButtons();
+  }
+
+  function selectItem(id) {
+    const item = queue.find(i => i.id === id);
+    if (!item) return;
+    activeId = id;
+
+    if (activeNameEl) activeNameEl.textContent = item.name;
 
     if (sliderOffsetX) {
-      sliderOffsetX.min = -Math.round(w * 0.45);
-      sliderOffsetX.max = Math.round(w * 0.2);
-      sliderOffsetX.value = currentSettings.offsetX;
+      sliderOffsetX.min = -Math.round(item.width * 0.45);
+      sliderOffsetX.max = Math.round(item.width * 0.2);
+      sliderOffsetX.value = item.settings.offsetX;
     }
     if (sliderOffsetY) {
-      sliderOffsetY.min = -Math.round(h * 0.45);
-      sliderOffsetY.max = Math.round(h * 0.2);
-      sliderOffsetY.value = currentSettings.offsetY;
+      sliderOffsetY.min = -Math.round(item.height * 0.45);
+      sliderOffsetY.max = Math.round(item.height * 0.2);
+      sliderOffsetY.value = item.settings.offsetY;
     }
-    if (sliderGain) sliderGain.value = currentSettings.gain;
-    if (sliderScale) sliderScale.value = currentSettings.sizeScale;
+    if (sliderGain) sliderGain.value = item.settings.gain;
+    if (sliderScale) sliderScale.value = item.settings.sizeScale;
 
-    const activeKey = (currentDetected && currentDetected.presetKey) || 'new';
-    document.querySelectorAll('#panel-image .btn-preset').forEach(b => {
-      b.classList.toggle('active', b.dataset.preset === activeKey);
+    document.querySelectorAll('#panel-image .btn-preset[data-preset]').forEach(b => {
+      b.classList.toggle('active', b.dataset.preset === item.presetKey);
     });
 
-    updateSliderLabels();
-    updateDetectBadge();
-    renderTuner();
+    updateSliderLabels(item.settings);
+    updateDetectBadge(item);
+    renderActiveTuner();
+    renderQueueList();
   }
 
-  const imgPresetButtons = document.querySelectorAll('#panel-image .btn-preset');
-  imgPresetButtons.forEach(btn => {
-    btn.addEventListener('click', () => {
-      imgPresetButtons.forEach(b => b.classList.remove('active'));
-      btn.classList.add('active');
-      const presetKey = btn.dataset.preset;
-      const w = currentPreviewFrame ? currentPreviewFrame.width : 1536;
-      const h = currentPreviewFrame ? currentPreviewFrame.height : 1536;
-      const p = getAdaptiveImagePreset(presetKey, w, h);
-      Object.assign(currentSettings, p);
-      if (sliderOffsetX) sliderOffsetX.value = currentSettings.offsetX;
-      if (sliderOffsetY) sliderOffsetY.value = currentSettings.offsetY;
-      if (sliderGain) sliderGain.value = currentSettings.gain;
-      if (sliderScale) sliderScale.value = currentSettings.sizeScale;
-      updateSliderLabels();
-      renderTuner();
+  function renderActiveTuner() {
+    const item = getActiveItem();
+    if (!item || !watermarkEngine) return;
+    renderLivePreview({
+      beforeCanvas,
+      mainCanvas,
+      zoomCanvas,
+      zoomCleanedCanvas,
+      frame: item.previewFrame,
+      base: item.base,
+      settings: item.settings,
+      bgSource: watermarkEngine,
+      originalBitmap: item.bitmap,
+      showBox: chkGuideBox ? chkGuideBox.checked : true
     });
+  }
+
+  function cleanupItemResources(item) {
+    if (item.originalUrl) URL.revokeObjectURL(item.originalUrl);
+    if (item.resultUrl) URL.revokeObjectURL(item.resultUrl);
+    if (item.bitmap) item.bitmap.close();
+  }
+
+  function removeItem(id) {
+    const idx = queue.findIndex(i => i.id === id);
+    if (idx === -1) return;
+    cleanupItemResources(queue[idx]);
+    queue.splice(idx, 1);
+
+    if (!queue.length) {
+      resetAll();
+      return;
+    }
+    if (activeId === id) {
+      activeId = queue[Math.min(idx, queue.length - 1)].id;
+    }
+    selectItem(activeId);
+  }
+
+  function resetAll() {
+    queue.forEach(cleanupItemResources);
+    queue = [];
+    activeId = null;
+    batchBar?.classList.add('hidden');
+    tunerContainer?.classList.add('hidden');
+    statusContainer?.classList.add('hidden');
+    resultsArea?.classList.add('hidden');
+    if (resultsArea) resultsArea.innerHTML = '';
+    dropzone.classList.remove('hidden');
+    fileInput.value = '';
+    syncActionButtons();
+  }
+
+  function propagateSettingsIfSynced(sourceItem) {
+    if (!chkSyncAll?.checked || !sourceItem) return;
+    for (const item of queue) {
+      if (item.id === sourceItem.id) continue;
+      item.presetKey = sourceItem.presetKey;
+      item.settings = { ...sourceItem.settings };
+      if (item.status === 'done') item.status = 'ready';
+    }
+  }
+
+  document.querySelectorAll('#panel-image .btn-preset[data-preset]').forEach(btn => {
+    btn.addEventListener('click', () => {
+      const item = getActiveItem();
+      if (!item) return;
+      const presetKey = btn.dataset.preset;
+      const p = getAdaptiveImagePreset(presetKey, item.width, item.height);
+      item.presetKey = presetKey;
+      item.settings = { ...p };
+      if (item.status === 'done') item.status = 'ready';
+
+      if (chkSyncAll?.checked) {
+        for (const other of queue) {
+          if (other.id === item.id) continue;
+          other.presetKey = presetKey;
+          other.settings = getAdaptiveImagePreset(presetKey, other.width, other.height);
+          if (other.status === 'done') other.status = 'ready';
+        }
+      }
+
+      selectItem(item.id);
+    });
+  });
+
+  btnRedetect?.addEventListener('click', () => {
+    const item = getActiveItem();
+    if (!item || !watermarkEngine) return;
+    const detected = detectWatermarkCandidate(item.previewFrame.imageData, item.width, item.height, watermarkEngine.bg96);
+    item.detected = detected;
+    item.presetKey = detected.presetKey || 'new';
+    item.settings = {
+      gain: detected.gain,
+      offsetX: detected.offsetX,
+      offsetY: detected.offsetY,
+      sizeScale: detected.sizeScale
+    };
+    if (item.status === 'done') item.status = 'ready';
+    selectItem(item.id);
   });
 
   function bindSlider(element, prop, isFloat = false) {
     if (!element) return;
     element.addEventListener('input', (e) => {
-      currentSettings[prop] = isFloat ? parseFloat(e.target.value) : parseInt(e.target.value, 10);
-      updateSliderLabels();
-      renderTuner();
+      const item = getActiveItem();
+      if (!item) return;
+      item.settings[prop] = isFloat ? parseFloat(e.target.value) : parseInt(e.target.value, 10);
+      if (item.status === 'done') item.status = 'ready';
+      propagateSettingsIfSynced(item);
+      updateSliderLabels(item.settings);
+      renderActiveTuner();
+      renderQueueList();
     });
   }
 
@@ -1281,31 +1784,56 @@ function initImageRemover() {
   bindSlider(sliderOffsetX, 'offsetX', false);
   bindSlider(sliderOffsetY, 'offsetY', false);
 
+  chkGuideBox?.addEventListener('change', renderActiveTuner);
+
   btnResetSliders?.addEventListener('click', () => {
-    applyAutoSettings();
+    const item = getActiveItem();
+    if (!item) return;
+    if (item.detected) {
+      item.presetKey = item.detected.presetKey || 'new';
+      item.settings = {
+        gain: item.detected.gain,
+        offsetX: item.detected.offsetX,
+        offsetY: item.detected.offsetY,
+        sizeScale: item.detected.sizeScale
+      };
+    } else {
+      item.presetKey = 'new';
+      item.settings = getAdaptiveImagePreset('new', item.width, item.height);
+    }
+    if (item.status === 'done') item.status = 'ready';
+    selectItem(item.id);
   });
 
-  dropzone.onclick = () => {
-    if (!isProcessing) fileInput.click();
+  btnAddMore?.addEventListener('click', () => {
+    if (!isBusy) fileInput.click();
+  });
+
+  btnClearAll?.addEventListener('click', resetAll);
+
+  dropzone.onclick = () => { if (!isBusy) fileInput.click(); };
+  dropzone.onkeydown = (e) => {
+    if ((e.key === 'Enter' || e.key === ' ') && !isBusy) {
+      e.preventDefault();
+      fileInput.click();
+    }
   };
 
   dropzone.ondragover = (e) => {
     e.preventDefault();
-    if (!isProcessing) dropzone.classList.add('drag-over');
+    if (!isBusy) dropzone.classList.add('drag-over');
   };
-
   dropzone.ondragleave = () => dropzone.classList.remove('drag-over');
-
   dropzone.ondrop = (e) => {
     e.preventDefault();
     dropzone.classList.remove('drag-over');
-    if (isProcessing) return;
-    if (e.dataTransfer.files.length) handleImageFile(e.dataTransfer.files[0]);
+    if (isBusy) return;
+    if (e.dataTransfer.files.length) routeDroppedFiles(e.dataTransfer.files, 'image');
   };
 
   fileInput.onchange = (e) => {
-    if (isProcessing) return;
-    if (e.target.files.length) handleImageFile(e.target.files[0]);
+    if (isBusy) return;
+    if (e.target.files.length) routeDroppedFiles(e.target.files, 'image');
     fileInput.value = '';
   };
 
@@ -1323,9 +1851,7 @@ function initImageRemover() {
         const imageData = cx.getImageData(0, 0, width, height);
         bmp.close();
         return { width, height, imageData };
-      } catch {
-        // Fallback to Image element
-      }
+      } catch { }
     }
 
     return new Promise((resolve, reject) => {
@@ -1350,228 +1876,280 @@ function initImageRemover() {
     });
   }
 
-  function renderTuner() {
-    if (!currentPreviewFrame || !mainCanvas || !watermarkEngine) return;
-    const { width, height, imageData } = currentPreviewFrame;
+  async function enqueueImageFiles(files) {
+    const valid = Array.from(files).filter(f => f.type.startsWith('image/') || /\.(png|jpe?g|webp)$/i.test(f.name));
+    if (!valid.length || isBusy) return;
 
-    const offscreen = document.createElement('canvas');
-    offscreen.width = width;
-    offscreen.height = height;
-
-    const copy = new ImageData(new Uint8ClampedArray(imageData.data), width, height);
-    const { wm, roi } = cleanFrame(watermarkEngine.bg96, copy, width, height, currentBase, currentSettings);
-    offscreen.getContext('2d').putImageData(copy, 0, 0);
-
-    const maxW = 360;
-    const scale = Math.min(1, maxW / width);
-    mainCanvas.width = Math.round(width * scale);
-    mainCanvas.height = Math.round(height * scale);
-    const mctx = mainCanvas.getContext('2d');
-    mctx.drawImage(offscreen, 0, 0, mainCanvas.width, mainCanvas.height);
-    mctx.strokeStyle = '#6366f1';
-    mctx.lineWidth = 2;
-    mctx.strokeRect(wm.x * scale, wm.y * scale, wm.width * scale, wm.height * scale);
-
-    if (zoomCanvas && currentOriginalBitmap) {
-      const zctx = zoomCanvas.getContext('2d');
-      zctx.imageSmoothingEnabled = false;
-      zctx.clearRect(0, 0, zoomCanvas.width, zoomCanvas.height);
-      zctx.drawImage(currentOriginalBitmap, roi.x, roi.y, roi.width, roi.height, 0, 0, zoomCanvas.width, zoomCanvas.height);
-      const sx = zoomCanvas.width / roi.width;
-      const sy = zoomCanvas.height / roi.height;
-      zctx.strokeStyle = '#2563eb';
-      zctx.lineWidth = 2;
-      zctx.strokeRect((wm.x - roi.x) * sx, (wm.y - roi.y) * sy, wm.width * sx, wm.height * sy);
+    const wasEmpty = queue.length === 0;
+    if (wasEmpty) {
+      setDropzoneLoading(true, valid.length > 1 ? `Loading ${valid.length} images...` : 'Loading image...');
+    } else {
+      isBusy = true;
     }
-
-    if (zoomCleanedCanvas) {
-      const zctx = zoomCleanedCanvas.getContext('2d');
-      zctx.imageSmoothingEnabled = false;
-      zctx.clearRect(0, 0, zoomCleanedCanvas.width, zoomCleanedCanvas.height);
-
-      zctx.drawImage(offscreen, roi.x, roi.y, roi.width, roi.height, 0, 0, zoomCleanedCanvas.width, zoomCleanedCanvas.height);
-
-      const sx = zoomCleanedCanvas.width / roi.width;
-      const sy = zoomCleanedCanvas.height / roi.height;
-      zctx.strokeStyle = '#16a34a';
-      zctx.lineWidth = 2;
-      zctx.strokeRect((wm.x - roi.x) * sx, (wm.y - roi.y) * sy, wm.width * sx, wm.height * sy);
-    }
-  }
-
-  async function handleImageFile(file) {
-    if (!file.type.startsWith('image/')) return;
-    if (isProcessing) return;
-
-    setDropzoneLoading(true, 'Loading image preview...');
-    currentFile = file;
 
     resultsArea.classList.add('hidden');
-    tunerContainer.classList.add('hidden');
 
     try {
       if (!watermarkEngine) {
         watermarkEngine = await WatermarkEngine.create();
       }
 
-      currentPreviewFrame = await grabImageFrame(file);
+      let firstNewId = null;
+      for (const file of valid) {
+        try {
+          const previewFrame = await grabImageFrame(file);
+          const base = watermarkEngine.getWatermarkInfo(previewFrame.width, previewFrame.height);
+          const bitmap = await createImageBitmap(previewFrame.imageData);
+          const detected = detectWatermarkCandidate(previewFrame.imageData, previewFrame.width, previewFrame.height, watermarkEngine.bg96);
+          const settings = {
+            gain: detected.gain,
+            offsetX: detected.offsetX,
+            offsetY: detected.offsetY,
+            sizeScale: detected.sizeScale
+          };
 
-      // Populate staging card
-      if (stagingPreview) {
-        stagingPreview.src = URL.createObjectURL(file);
-      }
-      if (stagingFilename) {
-        stagingFilename.textContent = file.name;
-      }
-      if (stagingDims) {
-        stagingDims.textContent = `${currentPreviewFrame.width} × ${currentPreviewFrame.height} px`;
+          const item = {
+            id: nextId++,
+            file,
+            name: file.name,
+            width: previewFrame.width,
+            height: previewFrame.height,
+            previewFrame,
+            bitmap,
+            base,
+            detected,
+            presetKey: detected.presetKey || 'new',
+            settings,
+            status: 'ready',
+            originalUrl: URL.createObjectURL(file),
+            resultUrl: null,
+            resultBlob: null,
+            outputName: replaceExt(file.name, 'png')
+          };
+          queue.push(item);
+          if (firstNewId === null) firstNewId = item.id;
+        } catch (err) {
+          console.error('Failed to load image:', file.name, err);
+          showToast(`Could not load "${file.name}": ${err.message || 'Invalid image'}`, 'error');
+        }
       }
 
-      // Hide dropzone and show staging card
-      dropzone.classList.add('hidden');
-      if (stagingCard) {
-        stagingCard.classList.remove('hidden');
-        smoothScrollTo(stagingCard);
+      if (queue.length) {
+        dropzone.classList.add('hidden');
+        tunerContainer.classList.remove('hidden');
+        selectItem(firstNewId ?? queue[0].id);
+        smoothScrollTo(queue.length > 1 ? batchBar : tunerContainer);
       }
-    } catch (err) {
-      console.error(err);
-      alert('Error loading image: ' + (err.message || err));
     } finally {
       setDropzoneLoading(false);
     }
   }
 
-  // Handle "Try Auto Detect" button (triggers Direct Link & reveals tuner)
-  btnAutoDetect?.addEventListener('click', async () => {
-    if (!currentFile || !watermarkEngine || !currentPreviewFrame) return;
+  queueImageFilesExternal = enqueueImageFiles;
 
-    // Trigger Monetag Direct Link (formerly on Download button)
-    handleAutoDetectAd();
+  async function processImageItem(item) {
+    const { width, height, imageData } = item.previewFrame;
+    const copy = new ImageData(new Uint8ClampedArray(imageData.data), width, height);
+    cleanFrame(watermarkEngine, copy, width, height, item.base, item.settings);
 
-    // Hide staging card
-    if (stagingCard) stagingCard.classList.add('hidden');
+    const canvas = document.createElement('canvas');
+    canvas.width = width;
+    canvas.height = height;
+    canvas.getContext('2d').putImageData(copy, 0, 0);
 
-    try {
-      currentBase = watermarkEngine.getWatermarkInfo(currentPreviewFrame.width, currentPreviewFrame.height);
-      if (currentOriginalBitmap) currentOriginalBitmap.close();
-      currentOriginalBitmap = await createImageBitmap(currentPreviewFrame.imageData);
-
-      // Run Auto-Detection
-      currentDetected = detectWatermarkCandidate(currentPreviewFrame.imageData, currentPreviewFrame.width, currentPreviewFrame.height, watermarkEngine.bg96);
-
-      tunerContainer.classList.remove('hidden');
-      applyAutoSettings();
-      smoothScrollTo(tunerContainer);
-    } catch (err) {
-      console.error('Error running auto detection:', err);
-    }
-  });
-
-  // Reset/Change Image Helper
-  function resetImageUploader() {
-    if (stagingCard) stagingCard.classList.add('hidden');
-    tunerContainer.classList.add('hidden');
-    resultsArea.classList.add('hidden');
-    dropzone.classList.remove('hidden');
-    fileInput.value = '';
-    currentFile = null;
-    currentPreviewFrame = null;
-    if (currentOriginalBitmap) {
-      currentOriginalBitmap.close();
-      currentOriginalBitmap = null;
-    }
-    smoothScrollTo(dropzone);
+    const blob = await new Promise(r => canvas.toBlob(r, 'image/png'));
+    if (!blob) throw new Error('PNG encoding failed');
+    if (item.resultUrl) URL.revokeObjectURL(item.resultUrl);
+    item.resultBlob = blob;
+    item.resultUrl = URL.createObjectURL(blob);
+    item.outputName = replaceExt(item.name, 'png');
+    item.status = 'done';
   }
 
-  btnChangeFile?.addEventListener('click', resetImageUploader);
-  document.getElementById('btn-img-change-file-tuner')?.addEventListener('click', resetImageUploader);
-
   btnExport?.addEventListener('click', async () => {
-    if (!currentFile || !watermarkEngine || !currentPreviewFrame) return;
+    const item = getActiveItem();
+    if (!item || !watermarkEngine || isBusy) return;
 
-    handleExportAd();
-
-    // Preload Monetag Popunder for the Download button
-    loadMonetagPopunder();
-
-    tunerContainer.classList.add('hidden');
-    resultsArea.classList.add('hidden');
-
+    isBusy = true;
     try {
-      const { width, height, imageData } = currentPreviewFrame;
-      const copy = new ImageData(new Uint8ClampedArray(imageData.data), width, height);
-      cleanFrame(watermarkEngine.bg96, copy, width, height, currentBase, currentSettings);
-
-      const canvas = document.createElement('canvas');
-      canvas.width = width;
-      canvas.height = height;
-      canvas.getContext('2d').putImageData(copy, 0, 0);
-
-      const blob = await new Promise(r => canvas.toBlob(r, 'image/png'));
-      const originalUrl = URL.createObjectURL(currentFile);
-      const url = URL.createObjectURL(blob);
+      item.status = 'processing';
+      renderQueueList();
+      await processImageItem(item);
+      renderQueueList();
+      triggerDownload(item.resultUrl, item.outputName);
 
       resultsArea.classList.remove('hidden');
       resultsArea.innerHTML = `
-        <div class="card">
-          <h3 class="font-bold text-center mb-4">Image Watermark Cleaned Successfully!</h3>
+        <div class="result-card">
+          <h3 class="result-title">Image Cleaned Successfully — Zero Quality Loss</h3>
           <div class="grid grid-cols-1 md:grid-cols-2 gap-4">
             <div>
-              <p class="text-xs mb-2">Original (${width}x${height}px)</p>
-              <div class="checker p-2 text-center">
-                <img src="${originalUrl}" alt="Original image with watermark (${width}x${height}px)" style="max-height: 250px; margin: 0 auto; object-fit: contain; width: 100%;" />
+              <p class="text-xs result-label">Original (${item.width}×${item.height}px)</p>
+              <div class="checker result-media-box">
+                <img src="${item.originalUrl}" alt="Original image" />
               </div>
             </div>
             <div>
-              <p class="text-xs mb-2 text-green-600">Cleaned Result</p>
-              <div class="checker p-2 text-center">
-                <img src="${url}" alt="Cleaned result image without watermark" style="max-height: 250px; margin: 0 auto; object-fit: contain; width: 100%;" />
+              <p class="text-xs result-label result-label-clean">Cleaned PNG (${item.width}×${item.height}px)</p>
+              <div class="checker result-media-box">
+                <img src="${item.resultUrl}" alt="Cleaned image" />
               </div>
             </div>
           </div>
-          <div class="mt-4 text-center flex items-center justify-center gap-3">
-            <a href="${url}" download="clean_${currentFile.name}" class="btn btn-primary" id="btn-img-download">
-              <iconify-icon icon="ph:download-simple-bold" width="16"></iconify-icon>
-              Download Cleaned PNG
-            </a>
-            <button type="button" class="btn btn-secondary text-xs" id="btn-img-clean-another">
-              <iconify-icon icon="ph:arrows-clockwise" width="16"></iconify-icon>
-              Clean Another
+          <div class="result-actions">
+            <button type="button" class="btn btn-primary" id="btn-img-dl-again">
+              <iconify-icon icon="ph:download-simple-bold" width="16"></iconify-icon> Download PNG
+            </button>
+            <button type="button" class="btn btn-secondary" id="btn-img-clean-another">
+              <iconify-icon icon="ph:arrows-clockwise" width="16"></iconify-icon> Clean Another
             </button>
           </div>
-          ${getPromoCardHtml('image')}
         </div>
       `;
 
-      document.getElementById('btn-img-clean-another')?.addEventListener('click', resetImageUploader);
-
+      document.getElementById('btn-img-dl-again')?.addEventListener('click', () => {
+        triggerDownload(item.resultUrl, item.outputName);
+      });
+      document.getElementById('btn-img-clean-another')?.addEventListener('click', resetAll);
       smoothScrollTo(resultsArea);
     } catch (err) {
       console.error(err);
-      alert('Error exporting image: ' + err.message);
+      item.status = 'error';
+      renderQueueList();
+      showToast('Error exporting image: ' + (err.message || err), 'error');
+    } finally {
+      isBusy = false;
     }
   });
+
+  async function processAllImages() {
+    if (!queue.length || !watermarkEngine || isBusy) return;
+    isBusy = true;
+    statusContainer?.classList.remove('hidden');
+    resultsArea.classList.add('hidden');
+    if (progressBar) progressBar.style.width = '0%';
+    if (progressText) progressText.textContent = `0 / ${queue.length} cleaned`;
+
+    let completed = 0;
+    let failed = 0;
+    for (const item of queue) {
+      try {
+        item.status = 'processing';
+        renderQueueList();
+        await processImageItem(item);
+      } catch (err) {
+        console.error('Batch image error:', item.name, err);
+        item.status = 'error';
+        failed++;
+      }
+      completed++;
+      const pct = Math.round((completed / queue.length) * 100);
+      if (progressBar) progressBar.style.width = `${pct}%`;
+      if (progressText) progressText.textContent = `${completed} / ${queue.length} (${pct}%)`;
+      renderQueueList();
+    }
+
+    isBusy = false;
+    statusContainer?.classList.add('hidden');
+    syncActionButtons();
+    renderBatchImageResults(failed);
+  }
+
+  function renderBatchImageResults(failed = 0) {
+    const doneItems = queue.filter(i => i.status === 'done' && i.resultBlob);
+    if (!doneItems.length) {
+      showToast('No images could be processed.', 'error');
+      return;
+    }
+    resultsArea.classList.remove('hidden');
+    resultsArea.innerHTML = `
+      <div class="result-card">
+        <div class="batch-result-header">
+          <div>
+            <h3 class="result-title">Batch Complete: ${doneItems.length} of ${queue.length} Images Cleaned</h3>
+            <p class="result-sub">${failed > 0 ? `${failed} failed. ` : ''}100% lossless client-side PNG output ready for download.</p>
+          </div>
+          <div class="result-actions-inline">
+            <button type="button" class="btn btn-success" id="btn-img-res-zip">
+              <iconify-icon icon="ph:file-zip-bold" width="17"></iconify-icon> Download All as ZIP (${doneItems.length})
+            </button>
+            <button type="button" class="btn btn-secondary" id="btn-img-batch-reset">
+              <iconify-icon icon="ph:arrows-clockwise" width="16"></iconify-icon> New Batch
+            </button>
+          </div>
+        </div>
+        <div class="batch-results-grid">
+          ${doneItems.map(item => `
+            <div class="batch-result-item">
+              <div class="checker batch-result-thumb">
+                <img src="${item.resultUrl}" alt="${escapeHtml(item.outputName)}" />
+              </div>
+              <div class="batch-result-info">
+                <span class="batch-result-name" title="${escapeHtml(item.outputName)}">${escapeHtml(item.outputName)}</span>
+                <span class="batch-result-dims">${item.width}×${item.height}px</span>
+              </div>
+              <button type="button" class="btn btn-primary btn-sm" data-batch-dl="${item.id}">
+                <iconify-icon icon="ph:download-simple-bold" width="14"></iconify-icon> Download
+              </button>
+            </div>
+          `).join('')}
+        </div>
+      </div>
+    `;
+
+    document.getElementById('btn-img-res-zip')?.addEventListener('click', downloadImagesAsZip);
+    document.getElementById('btn-img-batch-reset')?.addEventListener('click', resetAll);
+    resultsArea.querySelectorAll('[data-batch-dl]').forEach(btn => {
+      btn.addEventListener('click', () => {
+        const item = queue.find(i => i.id === Number(btn.dataset.batchDl));
+        if (item?.resultUrl) triggerDownload(item.resultUrl, item.outputName);
+      });
+    });
+    smoothScrollTo(resultsArea);
+  }
+
+  async function downloadImagesAsZip() {
+    const doneItems = queue.filter(i => i.status === 'done' && i.resultBlob);
+    if (!doneItems.length) return;
+    try {
+      const zipBlob = await createZipBlob(doneItems.map(i => ({ name: i.outputName, blob: i.resultBlob })));
+      const zipUrl = URL.createObjectURL(zipBlob);
+      triggerDownload(zipUrl, 'gemini-cleaned-images.zip');
+      setTimeout(() => URL.revokeObjectURL(zipUrl), 10000);
+    } catch (err) {
+      console.error('ZIP creation failed:', err);
+      showToast('Failed to build ZIP archive: ' + (err.message || err), 'error');
+    }
+  }
+
+  btnProcessAll?.addEventListener('click', processAllImages);
+  btnDownloadZip?.addEventListener('click', downloadImagesAsZip);
 }
 
 function initVideoRemover() {
+  const compatBanner = document.getElementById('video-compat-banner');
   const dropzone = document.getElementById('video-dropzone');
   const fileInput = document.getElementById('video-input');
   const statusContainer = document.getElementById('video-status');
+  const statusTitle = document.getElementById('video-status-title');
   const progressBar = document.getElementById('video-progress-bar');
   const progressText = document.getElementById('video-progress-text');
   const resultsArea = document.getElementById('video-results');
 
-  const stagingCard = document.getElementById('video-staging-card');
-  const stagingPreview = document.getElementById('video-staging-preview');
-  const stagingFilename = document.getElementById('video-staging-filename');
-  const stagingDims = document.getElementById('video-staging-dims');
-  const btnAutoDetect = document.getElementById('btn-video-auto-detect');
-  const btnChangeFile = document.getElementById('btn-video-change-file');
+  const batchBar = document.getElementById('video-batch-bar');
+  const batchCount = document.getElementById('video-batch-count');
+  const queueList = document.getElementById('video-queue-list');
+  const chkSyncAll = document.getElementById('chk-video-sync-all');
+  const btnAddMore = document.getElementById('btn-video-add-more');
+  const btnClearAll = document.getElementById('btn-video-clear-all');
 
   const tunerContainer = document.getElementById('video-tuner-container');
+  const activeNameEl = document.getElementById('video-active-name');
+  const beforeCanvas = document.getElementById('video-before-canvas');
   const mainCanvas = document.getElementById('video-main-canvas');
   const zoomCanvas = document.getElementById('video-zoom-canvas');
   const zoomCleanedCanvas = document.getElementById('video-zoom-cleaned-canvas');
+  const chkGuideBox = document.getElementById('chk-video-guide-box');
 
   const sliderGain = document.getElementById('slider-video-gain');
   const sliderScale = document.getElementById('slider-video-scale');
@@ -1583,29 +2161,37 @@ function initVideoRemover() {
   const lblOffsetX = document.getElementById('lbl-video-offset-x');
   const lblOffsetY = document.getElementById('lbl-video-offset-y');
 
+  const btnRedetect = document.getElementById('btn-video-redetect');
   const btnResetSliders = document.getElementById('btn-video-reset-sliders');
   const btnExport = document.getElementById('btn-video-export');
+  const btnProcessAll = document.getElementById('btn-video-process-all');
+  const processCountEl = document.getElementById('video-process-count');
+  const btnDownloadZip = document.getElementById('btn-video-download-zip');
 
   if (!dropzone || !fileInput) return;
 
-  let currentFile = null;
-  let currentPreviewFrame = null;
-  let currentBase = null;
-  let currentOriginalBitmap = null;
-  let currentDetected = null;
-  let isProcessing = false;
+  if (!VideoWatermarkEngine.isSupported() && compatBanner) {
+    compatBanner.classList.remove('hidden');
+  }
 
-  const currentSettings = { gain: 0.6, offsetX: -24, offsetY: -24, sizeScale: 1 };
+  initCompareStage('video');
 
-  function setDropzoneLoading(loading, message = 'Extracting best frame...') {
-    isProcessing = loading;
+  let queue = [];
+  let activeId = null;
+  let isBusy = false;
+  let nextId = 1;
+
+  const getActiveItem = () => queue.find(item => item.id === activeId) || null;
+
+  function setDropzoneLoading(loading, message = 'Extracting preview frame...') {
+    isBusy = loading;
     if (loading) {
       dropzone.classList.add('loading');
       dropzone.innerHTML = `
         <div class="dropzone-loader">
           <div class="dropzone-spinner"></div>
-          <p class="dropzone-title text-indigo-600">${message}</p>
-          <p class="dropzone-sub">Scanning video frames & auto-detecting watermark...</p>
+          <p class="dropzone-title">${escapeHtml(message)}</p>
+          <p class="dropzone-sub">Scanning frames &amp; detecting watermark...</p>
         </div>
       `;
     } else {
@@ -1614,102 +2200,264 @@ function initVideoRemover() {
         <div class="dropzone-icon">
           <iconify-icon icon="ph:video-bold"></iconify-icon>
         </div>
-        <p class="dropzone-title">Upload or drag a Gemini Veo 3 video</p>
-        <p class="dropzone-sub">Supports MP4, WebM, MOV</p>
+        <p class="dropzone-title">Drop or select Google Flow, Veo, or Gemini Videos</p>
+        <p class="dropzone-sub">Supports MP4, MOV, WebM • Single or Batch Upload • Original Audio Preserved</p>
       `;
     }
   }
 
-  function updateSliderLabels() {
-    if (lblGain) lblGain.textContent = `${currentSettings.gain.toFixed(2)}x`;
-    if (lblScale) lblScale.textContent = `${currentSettings.sizeScale.toFixed(2)}x`;
-    if (lblOffsetX) lblOffsetX.textContent = `${currentSettings.offsetX}px`;
-    if (lblOffsetY) lblOffsetY.textContent = `${currentSettings.offsetY}px`;
+  function updateSliderLabels(settings) {
+    if (lblGain) lblGain.textContent = `${settings.gain.toFixed(2)}x`;
+    if (lblScale) lblScale.textContent = `${settings.sizeScale.toFixed(2)}x`;
+    if (lblOffsetX) lblOffsetX.textContent = `${settings.offsetX}px`;
+    if (lblOffsetY) lblOffsetY.textContent = `${settings.offsetY}px`;
   }
 
-  function updateDetectBadge() {
+  function updateDetectBadge(item) {
     const badgeEl = document.getElementById('video-detect-badge');
     if (!badgeEl) return;
-    if (currentDetected) {
-      if (currentDetected.matchFound) {
-        badgeEl.className = 'detect-badge';
-        badgeEl.innerHTML = `<iconify-icon icon="ph:scan" width="16" style="color: #6366f1;"></iconify-icon> <span>Auto-Detected: <strong>${currentDetected.name}</strong> (${Math.round(currentDetected.score * 100)}% match)</span>`;
-        badgeEl.classList.remove('hidden');
-      } else {
-        badgeEl.className = 'detect-badge warning';
-        badgeEl.innerHTML = `<iconify-icon icon="ph:info" width="16" style="color: #d97706;"></iconify-icon> <span>Standard Preset Applied (${currentDetected.name})</span>`;
-        badgeEl.classList.remove('hidden');
-      }
-    } else {
+    if (!item || !item.detected) {
       badgeEl.classList.add('hidden');
+      return;
+    }
+    if (item.detected.matchFound) {
+      badgeEl.className = 'detect-badge';
+      badgeEl.innerHTML = `<iconify-icon icon="ph:scan" width="16"></iconify-icon> <span>Auto-Detected: <strong>${escapeHtml(item.detected.name)}</strong> (${Math.round(item.detected.score * 100)}% match)</span>`;
+    } else {
+      badgeEl.className = 'detect-badge warning';
+      badgeEl.innerHTML = `<iconify-icon icon="ph:info" width="16"></iconify-icon> <span>Preset Applied (${escapeHtml(item.detected.name)})</span>`;
+    }
+    badgeEl.classList.remove('hidden');
+  }
+
+  function syncActionButtons() {
+    const count = queue.length;
+    const isBatch = count > 1;
+    const cleanedCount = queue.filter(i => i.status === 'done' && i.resultBlob).length;
+
+    btnExport?.classList.toggle('hidden', isBatch);
+    btnProcessAll?.classList.toggle('hidden', !isBatch);
+    if (processCountEl) processCountEl.textContent = String(count);
+    btnDownloadZip?.classList.toggle('hidden', !(isBatch && cleanedCount > 0));
+    if (btnDownloadZip && cleanedCount > 0) {
+      btnDownloadZip.innerHTML = `<iconify-icon icon="ph:file-zip-bold"></iconify-icon> Download All as ZIP (${cleanedCount})`;
     }
   }
 
-  function applyAutoSettings() {
-    const w = currentPreviewFrame ? currentPreviewFrame.width : 720;
-    const h = currentPreviewFrame ? currentPreviewFrame.height : 720;
-
-    let p;
-    if (currentDetected) {
-      p = {
-        gain: currentDetected.gain,
-        offsetX: currentDetected.offsetX,
-        offsetY: currentDetected.offsetY,
-        sizeScale: currentDetected.sizeScale
-      };
-    } else {
-      p = getAdaptiveVideoPreset('veo', w, h);
+  function renderQueueList() {
+    if (!batchBar || !queueList) return;
+    if (!queue.length) {
+      batchBar.classList.add('hidden');
+      queueList.innerHTML = '';
+      syncActionButtons();
+      return;
     }
-    Object.assign(currentSettings, p);
+
+    batchBar.classList.remove('hidden');
+    if (batchCount) {
+      const doneCount = queue.filter(i => i.status === 'done').length;
+      batchCount.textContent = doneCount > 0
+        ? `Queue (${queue.length} ${queue.length === 1 ? 'video' : 'videos'} • ${doneCount} cleaned)`
+        : `Queue (${queue.length} ${queue.length === 1 ? 'video' : 'videos'})`;
+    }
+
+    queueList.innerHTML = queue.map(item => {
+      const isActive = item.id === activeId;
+      const statusLabel = item.status === 'done'
+        ? '<span class="q-status q-done">Cleaned</span>'
+        : item.status === 'processing'
+          ? '<span class="q-status q-proc">Encoding...</span>'
+          : item.status === 'error'
+            ? '<span class="q-status q-err">Error</span>'
+            : '<span class="q-status q-ready">Ready</span>';
+
+      const dlBtn = item.status === 'done' && item.resultUrl
+        ? `<button type="button" class="q-btn q-btn-dl" data-dl-id="${item.id}" title="Download cleaned video"><iconify-icon icon="ph:download-simple-bold" width="14"></iconify-icon></button>`
+        : '';
+
+      return `
+        <div class="queue-item ${isActive ? 'active' : ''}" data-item-id="${item.id}">
+          <img class="queue-thumb" src="${item.thumbUrl}" alt="" />
+          <div class="queue-meta">
+            <div class="queue-name" title="${escapeHtml(item.name)}">${escapeHtml(item.name)}</div>
+            <div class="queue-sub">${item.width}×${item.height} • ${statusLabel}</div>
+          </div>
+          <div class="queue-item-actions">
+            ${dlBtn}
+            <button type="button" class="q-btn q-btn-rm" data-rm-id="${item.id}" title="Remove from queue"><iconify-icon icon="ph:x-bold" width="13"></iconify-icon></button>
+          </div>
+        </div>
+      `;
+    }).join('');
+
+    queueList.querySelectorAll('.queue-item').forEach(el => {
+      el.addEventListener('click', (e) => {
+        if (e.target.closest('button')) return;
+        selectItem(Number(el.dataset.itemId));
+      });
+    });
+
+    queueList.querySelectorAll('[data-dl-id]').forEach(btn => {
+      btn.addEventListener('click', (e) => {
+        e.stopPropagation();
+        const item = queue.find(i => i.id === Number(btn.dataset.dlId));
+        if (item?.resultUrl) triggerDownload(item.resultUrl, item.outputName);
+      });
+    });
+
+    queueList.querySelectorAll('[data-rm-id]').forEach(btn => {
+      btn.addEventListener('click', (e) => {
+        e.stopPropagation();
+        removeItem(Number(btn.dataset.rmId));
+      });
+    });
+
+    syncActionButtons();
+  }
+
+  function selectItem(id) {
+    const item = queue.find(i => i.id === id);
+    if (!item) return;
+    activeId = id;
+
+    if (activeNameEl) activeNameEl.textContent = item.name;
 
     if (sliderOffsetX) {
-      sliderOffsetX.min = -Math.round(w * 0.45);
-      sliderOffsetX.max = Math.round(w * 0.2);
-      sliderOffsetX.value = currentSettings.offsetX;
+      sliderOffsetX.min = -Math.round(item.width * 0.45);
+      sliderOffsetX.max = Math.round(item.width * 0.2);
+      sliderOffsetX.value = item.settings.offsetX;
     }
     if (sliderOffsetY) {
-      sliderOffsetY.min = -Math.round(h * 0.45);
-      sliderOffsetY.max = Math.round(h * 0.2);
-      sliderOffsetY.value = currentSettings.offsetY;
+      sliderOffsetY.min = -Math.round(item.height * 0.45);
+      sliderOffsetY.max = Math.round(item.height * 0.2);
+      sliderOffsetY.value = item.settings.offsetY;
     }
-    if (sliderGain) sliderGain.value = currentSettings.gain;
-    if (sliderScale) sliderScale.value = currentSettings.sizeScale;
+    if (sliderGain) sliderGain.value = item.settings.gain;
+    if (sliderScale) sliderScale.value = item.settings.sizeScale;
 
-    const activeKey = (currentDetected && currentDetected.presetKey) || 'veo';
-    document.querySelectorAll('#panel-video .btn-preset').forEach(b => {
-      b.classList.toggle('active', b.dataset.preset === activeKey);
+    document.querySelectorAll('#panel-video .btn-preset[data-preset]').forEach(b => {
+      b.classList.toggle('active', b.dataset.preset === item.presetKey);
     });
 
-    updateSliderLabels();
-    updateDetectBadge();
-    renderTuner();
+    updateSliderLabels(item.settings);
+    updateDetectBadge(item);
+    renderActiveTuner();
+    renderQueueList();
   }
 
-  const vidPresetButtons = document.querySelectorAll('#panel-video .btn-preset');
-  vidPresetButtons.forEach(btn => {
-    btn.addEventListener('click', () => {
-      vidPresetButtons.forEach(b => b.classList.remove('active'));
-      btn.classList.add('active');
-      const presetKey = btn.dataset.preset;
-      const w = currentPreviewFrame ? currentPreviewFrame.width : 720;
-      const h = currentPreviewFrame ? currentPreviewFrame.height : 720;
-      const p = getAdaptiveVideoPreset(presetKey, w, h);
-      Object.assign(currentSettings, p);
-      if (sliderOffsetX) sliderOffsetX.value = currentSettings.offsetX;
-      if (sliderOffsetY) sliderOffsetY.value = currentSettings.offsetY;
-      if (sliderGain) sliderGain.value = currentSettings.gain;
-      if (sliderScale) sliderScale.value = currentSettings.sizeScale;
-      updateSliderLabels();
-      renderTuner();
+  function renderActiveTuner() {
+    const item = getActiveItem();
+    if (!item || !videoEngine) return;
+    renderLivePreview({
+      beforeCanvas,
+      mainCanvas,
+      zoomCanvas,
+      zoomCleanedCanvas,
+      frame: item.previewFrame,
+      base: item.base,
+      settings: item.settings,
+      bgSource: videoEngine.engine,
+      originalBitmap: item.bitmap,
+      showBox: chkGuideBox ? chkGuideBox.checked : true
     });
+  }
+
+  function cleanupItemResources(item) {
+    if (item.originalUrl) URL.revokeObjectURL(item.originalUrl);
+    if (item.resultUrl) URL.revokeObjectURL(item.resultUrl);
+    if (item.bitmap) item.bitmap.close();
+  }
+
+  function removeItem(id) {
+    const idx = queue.findIndex(i => i.id === id);
+    if (idx === -1) return;
+    cleanupItemResources(queue[idx]);
+    queue.splice(idx, 1);
+
+    if (!queue.length) {
+      resetAll();
+      return;
+    }
+    if (activeId === id) {
+      activeId = queue[Math.min(idx, queue.length - 1)].id;
+    }
+    selectItem(activeId);
+  }
+
+  function resetAll() {
+    queue.forEach(cleanupItemResources);
+    queue = [];
+    activeId = null;
+    batchBar?.classList.add('hidden');
+    tunerContainer?.classList.add('hidden');
+    statusContainer?.classList.add('hidden');
+    resultsArea?.classList.add('hidden');
+    if (resultsArea) resultsArea.innerHTML = '';
+    dropzone.classList.remove('hidden');
+    fileInput.value = '';
+    syncActionButtons();
+  }
+
+  function propagateSettingsIfSynced(sourceItem) {
+    if (!chkSyncAll?.checked || !sourceItem) return;
+    for (const item of queue) {
+      if (item.id === sourceItem.id) continue;
+      item.presetKey = sourceItem.presetKey;
+      item.settings = { ...sourceItem.settings };
+      if (item.status === 'done') item.status = 'ready';
+    }
+  }
+
+  document.querySelectorAll('#panel-video .btn-preset[data-preset]').forEach(btn => {
+    btn.addEventListener('click', () => {
+      const item = getActiveItem();
+      if (!item) return;
+      const presetKey = btn.dataset.preset;
+      const p = getAdaptiveVideoPreset(presetKey, item.width, item.height);
+      item.presetKey = presetKey;
+      item.settings = { ...p };
+      if (item.status === 'done') item.status = 'ready';
+
+      if (chkSyncAll?.checked) {
+        for (const other of queue) {
+          if (other.id === item.id) continue;
+          other.presetKey = presetKey;
+          other.settings = getAdaptiveVideoPreset(presetKey, other.width, other.height);
+          if (other.status === 'done') other.status = 'ready';
+        }
+      }
+
+      selectItem(item.id);
+    });
+  });
+
+  btnRedetect?.addEventListener('click', () => {
+    const item = getActiveItem();
+    if (!item || !videoEngine) return;
+    const detected = detectVideoWatermarkCandidate(item.previewFrame.imageData, item.width, item.height, videoEngine.sparkleImage);
+    item.detected = detected;
+    item.presetKey = detected.presetKey || 'veo';
+    item.settings = {
+      gain: detected.gain,
+      offsetX: detected.offsetX,
+      offsetY: detected.offsetY,
+      sizeScale: detected.sizeScale
+    };
+    if (item.status === 'done') item.status = 'ready';
+    selectItem(item.id);
   });
 
   function bindSlider(element, prop, isFloat = false) {
     if (!element) return;
     element.addEventListener('input', (e) => {
-      currentSettings[prop] = isFloat ? parseFloat(e.target.value) : parseInt(e.target.value, 10);
-      updateSliderLabels();
-      renderTuner();
+      const item = getActiveItem();
+      if (!item) return;
+      item.settings[prop] = isFloat ? parseFloat(e.target.value) : parseInt(e.target.value, 10);
+      if (item.status === 'done') item.status = 'ready';
+      propagateSettingsIfSynced(item);
+      updateSliderLabels(item.settings);
+      renderActiveTuner();
+      renderQueueList();
     });
   }
 
@@ -1718,31 +2466,56 @@ function initVideoRemover() {
   bindSlider(sliderOffsetX, 'offsetX', false);
   bindSlider(sliderOffsetY, 'offsetY', false);
 
+  chkGuideBox?.addEventListener('change', renderActiveTuner);
+
   btnResetSliders?.addEventListener('click', () => {
-    applyAutoSettings();
+    const item = getActiveItem();
+    if (!item) return;
+    if (item.detected) {
+      item.presetKey = item.detected.presetKey || 'veo';
+      item.settings = {
+        gain: item.detected.gain,
+        offsetX: item.detected.offsetX,
+        offsetY: item.detected.offsetY,
+        sizeScale: item.detected.sizeScale
+      };
+    } else {
+      item.presetKey = 'veo';
+      item.settings = getAdaptiveVideoPreset('veo', item.width, item.height);
+    }
+    if (item.status === 'done') item.status = 'ready';
+    selectItem(item.id);
   });
 
-  dropzone.onclick = () => {
-    if (!isProcessing) fileInput.click();
+  btnAddMore?.addEventListener('click', () => {
+    if (!isBusy) fileInput.click();
+  });
+
+  btnClearAll?.addEventListener('click', resetAll);
+
+  dropzone.onclick = () => { if (!isBusy) fileInput.click(); };
+  dropzone.onkeydown = (e) => {
+    if ((e.key === 'Enter' || e.key === ' ') && !isBusy) {
+      e.preventDefault();
+      fileInput.click();
+    }
   };
 
   dropzone.ondragover = (e) => {
     e.preventDefault();
-    if (!isProcessing) dropzone.classList.add('drag-over');
+    if (!isBusy) dropzone.classList.add('drag-over');
   };
-
   dropzone.ondragleave = () => dropzone.classList.remove('drag-over');
-
   dropzone.ondrop = (e) => {
     e.preventDefault();
     dropzone.classList.remove('drag-over');
-    if (isProcessing) return;
-    if (e.dataTransfer.files.length) handleVideoFile(e.dataTransfer.files[0]);
+    if (isBusy) return;
+    if (e.dataTransfer.files.length) routeDroppedFiles(e.dataTransfer.files, 'video');
   };
 
   fileInput.onchange = (e) => {
-    if (isProcessing) return;
-    if (e.target.files.length) handleVideoFile(e.target.files[0]);
+    if (isBusy) return;
+    if (e.target.files.length) routeDroppedFiles(e.target.files, 'video');
     fileInput.value = '';
   };
 
@@ -1786,7 +2559,7 @@ function initVideoRemover() {
       const globalTimeout = setTimeout(() => {
         cleanup();
         reject(new Error('Timed out waiting for video frame extraction.'));
-      }, 10000);
+      }, 12000);
 
       v.onerror = () => {
         clearTimeout(globalTimeout);
@@ -1822,28 +2595,19 @@ function initVideoRemover() {
               v.removeEventListener('seeked', onSeeked);
               try {
                 cx.drawImage(v, 0, 0, w, h);
-                const imageData = cx.getImageData(0, 0, w, h);
-                res(imageData);
+                res(cx.getImageData(0, 0, w, h));
               } catch {
                 res(null);
               }
             };
 
-            const onSeeked = () => {
-              setTimeout(finish, 20);
-            };
-
-            const seekTimer = setTimeout(() => {
-              finish();
-            }, 1200);
+            const onSeeked = () => setTimeout(finish, 20);
+            const seekTimer = setTimeout(finish, 1200);
 
             v.addEventListener('seeked', onSeeked, { once: true });
             try {
-              if (Math.abs(v.currentTime - time) < 0.01) {
-                finish();
-              } else {
-                v.currentTime = time;
-              }
+              if (Math.abs(v.currentTime - time) < 0.01) finish();
+              else v.currentTime = time;
             } catch {
               finish();
             }
@@ -1880,180 +2644,115 @@ function initVideoRemover() {
 
         clearTimeout(globalTimeout);
         cleanup();
-        if (bestFrame) {
-          resolve({ width: w, height: h, imageData: bestFrame });
-        } else {
-          reject(new Error('Could not extract a readable frame from this video.'));
-        }
+        if (bestFrame) resolve({ width: w, height: h, imageData: bestFrame });
+        else reject(new Error('Could not extract a readable frame from this video.'));
       };
 
-      if (v.readyState >= 1) {
-        onReady();
-      } else {
+      if (v.readyState >= 1) onReady();
+      else {
         v.onloadedmetadata = onReady;
         v.onloadeddata = onReady;
       }
     });
   }
 
-  function renderTuner() {
-    if (!currentPreviewFrame || !mainCanvas || !videoEngine) return;
-    const { width, height, imageData } = currentPreviewFrame;
+  async function enqueueVideoFiles(files) {
+    const valid = Array.from(files).filter(f => f.type.startsWith('video/') || /\.(mp4|mov|webm)$/i.test(f.name));
+    if (!valid.length || isBusy) return;
 
-    const offscreen = document.createElement('canvas');
-    offscreen.width = width;
-    offscreen.height = height;
-
-    const copy = new ImageData(new Uint8ClampedArray(imageData.data), width, height);
-    const { wm, roi } = cleanFrame(videoEngine.sparkleImage, copy, width, height, currentBase, currentSettings);
-    offscreen.getContext('2d').putImageData(copy, 0, 0);
-
-    const maxW = 360;
-    const scale = Math.min(1, maxW / width);
-    mainCanvas.width = Math.round(width * scale);
-    mainCanvas.height = Math.round(height * scale);
-    const mctx = mainCanvas.getContext('2d');
-    mctx.drawImage(offscreen, 0, 0, mainCanvas.width, mainCanvas.height);
-    mctx.strokeStyle = '#6366f1';
-    mctx.lineWidth = 2;
-    mctx.strokeRect(wm.x * scale, wm.y * scale, wm.width * scale, wm.height * scale);
-
-    if (zoomCanvas && currentOriginalBitmap) {
-      const zctx = zoomCanvas.getContext('2d');
-      zctx.imageSmoothingEnabled = false;
-      zctx.clearRect(0, 0, zoomCanvas.width, zoomCanvas.height);
-      zctx.drawImage(currentOriginalBitmap, roi.x, roi.y, roi.width, roi.height, 0, 0, zoomCanvas.width, zoomCanvas.height);
-      const sx = zoomCanvas.width / roi.width;
-      const sy = zoomCanvas.height / roi.height;
-      zctx.strokeStyle = '#2563eb';
-      zctx.lineWidth = 2;
-      zctx.strokeRect((wm.x - roi.x) * sx, (wm.y - roi.y) * sy, wm.width * sx, wm.height * sy);
+    const wasEmpty = queue.length === 0;
+    if (wasEmpty) {
+      setDropzoneLoading(true, valid.length > 1 ? `Analyzing ${valid.length} videos...` : 'Extracting preview frame...');
+    } else {
+      isBusy = true;
     }
-
-    if (zoomCleanedCanvas) {
-      const zctx = zoomCleanedCanvas.getContext('2d');
-      zctx.imageSmoothingEnabled = false;
-      zctx.clearRect(0, 0, zoomCleanedCanvas.width, zoomCleanedCanvas.height);
-      zctx.drawImage(offscreen, roi.x, roi.y, roi.width, roi.height, 0, 0, zoomCleanedCanvas.width, zoomCleanedCanvas.height);
-      const sx = zoomCleanedCanvas.width / roi.width;
-      const sy = zoomCleanedCanvas.height / roi.height;
-      zctx.strokeStyle = '#16a34a';
-      zctx.lineWidth = 2;
-      zctx.strokeRect((wm.x - roi.x) * sx, (wm.y - roi.y) * sy, wm.width * sx, wm.height * sy);
-    }
-  }
-
-  async function handleVideoFile(file) {
-    if (!file.type.startsWith('video/')) return;
-    if (isProcessing) return;
-
-    setDropzoneLoading(true, 'Extracting best preview frame...');
-    currentFile = file;
 
     resultsArea.classList.add('hidden');
     statusContainer.classList.add('hidden');
-    tunerContainer.classList.add('hidden');
 
     try {
       if (!videoEngine) {
         videoEngine = await VideoWatermarkEngine.create();
       }
 
-      currentPreviewFrame = await grabPreviewFrame(file);
+      let firstNewId = null;
+      for (const file of valid) {
+        try {
+          const previewFrame = await grabPreviewFrame(file);
+          const base = videoEngine.getVeoWatermark(previewFrame.width, previewFrame.height);
+          const bitmap = await createImageBitmap(previewFrame.imageData);
+          const detected = detectVideoWatermarkCandidate(previewFrame.imageData, previewFrame.width, previewFrame.height, videoEngine.sparkleImage);
 
-      // Render video thumbnail to staging card
-      if (stagingPreview) {
-        const c = document.createElement('canvas');
-        c.width = currentPreviewFrame.width;
-        c.height = currentPreviewFrame.height;
-        c.getContext('2d').putImageData(currentPreviewFrame.imageData, 0, 0);
-        stagingPreview.src = c.toDataURL('image/jpeg', 0.85);
-      }
-      if (stagingFilename) {
-        stagingFilename.textContent = file.name;
-      }
-      if (stagingDims) {
-        stagingDims.textContent = `${currentPreviewFrame.width} × ${currentPreviewFrame.height} px`;
+          const thumbCanvas = document.createElement('canvas');
+          thumbCanvas.width = previewFrame.width;
+          thumbCanvas.height = previewFrame.height;
+          thumbCanvas.getContext('2d').putImageData(previewFrame.imageData, 0, 0);
+          const thumbUrl = thumbCanvas.toDataURL('image/jpeg', 0.78);
+
+          const item = {
+            id: nextId++,
+            file,
+            name: file.name,
+            width: previewFrame.width,
+            height: previewFrame.height,
+            previewFrame,
+            thumbUrl,
+            bitmap,
+            base,
+            detected,
+            presetKey: detected.presetKey || 'veo',
+            settings: {
+              gain: detected.gain,
+              offsetX: detected.offsetX,
+              offsetY: detected.offsetY,
+              sizeScale: detected.sizeScale
+            },
+            status: 'ready',
+            originalUrl: URL.createObjectURL(file),
+            resultUrl: null,
+            resultBlob: null,
+            outputName: replaceExt(file.name, 'mp4')
+          };
+          queue.push(item);
+          if (firstNewId === null) firstNewId = item.id;
+        } catch (err) {
+          console.error('Failed to load video:', file.name, err);
+          showToast(`Could not load "${file.name}": ${err.message || 'Unsupported video'}`, 'error');
+        }
       }
 
-      // Hide dropzone and show staging card
-      dropzone.classList.add('hidden');
-      if (stagingCard) {
-        stagingCard.classList.remove('hidden');
-        smoothScrollTo(stagingCard);
+      if (queue.length) {
+        dropzone.classList.add('hidden');
+        tunerContainer.classList.remove('hidden');
+        selectItem(firstNewId ?? queue[0].id);
+        smoothScrollTo(queue.length > 1 ? batchBar : tunerContainer);
       }
-    } catch (err) {
-      console.error(err);
-      alert('Could not generate preview frame for video: ' + (err.message || err));
     } finally {
       setDropzoneLoading(false);
     }
   }
 
-  // Handle "Try Auto Detect" button (triggers Direct Link & reveals tuner)
-  btnAutoDetect?.addEventListener('click', async () => {
-    if (!currentFile || !videoEngine || !currentPreviewFrame) return;
-
-    // Trigger Monetag Direct Link (formerly on Download button)
-    handleAutoDetectAd();
-
-    // Hide staging card
-    if (stagingCard) stagingCard.classList.add('hidden');
-
-    try {
-      currentBase = videoEngine.getVeoWatermark(currentPreviewFrame.width, currentPreviewFrame.height);
-      if (currentOriginalBitmap) currentOriginalBitmap.close();
-      currentOriginalBitmap = await createImageBitmap(currentPreviewFrame.imageData);
-
-      // Run Auto-Detection on video preview frame
-      currentDetected = detectVideoWatermarkCandidate(currentPreviewFrame.imageData, currentPreviewFrame.width, currentPreviewFrame.height, videoEngine.sparkleImage);
-
-      tunerContainer.classList.remove('hidden');
-      applyAutoSettings();
-      smoothScrollTo(tunerContainer);
-    } catch (err) {
-      console.error('Error running video auto detection:', err);
-    }
-  });
-
-  // Reset/Change Video Helper
-  function resetVideoUploader() {
-    if (stagingCard) stagingCard.classList.add('hidden');
-    tunerContainer.classList.add('hidden');
-    statusContainer.classList.add('hidden');
-    resultsArea.classList.add('hidden');
-    dropzone.classList.remove('hidden');
-    fileInput.value = '';
-    currentFile = null;
-    currentPreviewFrame = null;
-    if (currentOriginalBitmap) {
-      currentOriginalBitmap.close();
-      currentOriginalBitmap = null;
-    }
-    smoothScrollTo(dropzone);
-  }
-
-  btnChangeFile?.addEventListener('click', resetVideoUploader);
-  document.getElementById('btn-video-change-file-tuner')?.addEventListener('click', resetVideoUploader);
+  queueVideoFilesExternal = enqueueVideoFiles;
 
   btnExport?.addEventListener('click', async () => {
-    if (!currentFile || !videoEngine) return;
+    const item = getActiveItem();
+    if (!item || !videoEngine || isBusy) return;
 
-    handleExportAd();
-
-    // Preload Monetag Popunder for Download button
-    loadMonetagPopunder();
-
+    isBusy = true;
     tunerContainer.classList.add('hidden');
     statusContainer.classList.remove('hidden');
     resultsArea.classList.add('hidden');
+    if (statusTitle) statusTitle.textContent = `Cleaning & Encoding "${item.name}"...`;
     progressBar.style.width = '0%';
-    progressText.textContent = '0%';
+    progressText.textContent = '0% — keep tab open';
     smoothScrollTo(statusContainer);
 
     try {
-      const res = await videoEngine.process(currentFile, {
-        ...currentSettings,
+      item.status = 'processing';
+      renderQueueList();
+
+      const res = await videoEngine.process(item.file, {
+        ...item.settings,
         onProgress: ({ progress }) => {
           const pct = Math.round(progress * 100);
           progressBar.style.width = `${pct}%`;
@@ -2061,76 +2760,175 @@ function initVideoRemover() {
         }
       });
 
+      if (item.resultUrl) URL.revokeObjectURL(item.resultUrl);
+      if (item.originalUrl) URL.revokeObjectURL(item.originalUrl);
+      item.resultBlob = res.blob;
+      item.resultUrl = res.url;
+      item.originalUrl = res.originalUrl;
+      item.outputName = replaceExt(item.name, res.ext || 'mp4');
+      item.status = 'done';
+      renderQueueList();
+
       statusContainer.classList.add('hidden');
+      tunerContainer.classList.remove('hidden');
       resultsArea.classList.remove('hidden');
 
       resultsArea.innerHTML = `
-        <div class="card">
-          <h3 class="font-bold text-center mb-4">Video Watermark Cleaned Successfully!</h3>
+        <div class="result-card">
+          <h3 class="result-title">Video Watermark Cleaned Successfully!</h3>
           <div class="grid grid-cols-1 md:grid-cols-2 gap-4">
             <div>
-              <p class="text-xs mb-2">Original Video</p>
-              <video src="${res.originalUrl}" controls playsinline style="width:100%; max-height:280px;"></video>
+              <p class="text-xs result-label">Original Video</p>
+              <video src="${item.originalUrl}" controls playsinline class="result-video"></video>
             </div>
             <div>
-              <p class="text-xs mb-2 text-green-600">Cleaned Video</p>
-              <video src="${res.url}" controls playsinline style="width:100%; max-height:280px;"></video>
+              <p class="text-xs result-label result-label-clean">Cleaned Video (${res.ext.toUpperCase()})</p>
+              <video src="${item.resultUrl}" controls playsinline class="result-video"></video>
             </div>
           </div>
-          <div class="mt-4 text-center flex items-center justify-center gap-3">
-            <a href="${res.url}" download="clean_${currentFile.name}" class="btn btn-primary" id="btn-video-download">
+          <div class="result-actions">
+            <button type="button" class="btn btn-primary" id="btn-video-dl-again">
               <iconify-icon icon="ph:download-simple-bold" width="16"></iconify-icon>
-              Download Cleaned Video MP4
-            </a>
-            <button type="button" class="btn btn-secondary text-xs" id="btn-video-clean-another">
+              Download Cleaned ${res.ext.toUpperCase()}
+            </button>
+            <button type="button" class="btn btn-secondary" id="btn-video-clean-another">
               <iconify-icon icon="ph:arrows-clockwise" width="16"></iconify-icon>
               Clean Another Video
             </button>
           </div>
-          ${getPromoCardHtml('video')}
         </div>
       `;
 
-      document.getElementById('btn-video-clean-another')?.addEventListener('click', resetVideoUploader);
-
+      document.getElementById('btn-video-dl-again')?.addEventListener('click', () => {
+        triggerDownload(item.resultUrl, item.outputName);
+      });
+      document.getElementById('btn-video-clean-another')?.addEventListener('click', resetAll);
       smoothScrollTo(resultsArea);
     } catch (err) {
       console.error(err);
+      item.status = 'error';
+      renderQueueList();
       statusContainer.classList.add('hidden');
       tunerContainer.classList.remove('hidden');
-      alert(`Video processing failed: ${err.message || err}`);
+      showToast(`Video processing failed: ${err.message || err}`, 'error');
+    } finally {
+      isBusy = false;
     }
   });
-}
 
-// ── Results Screen Promo Card Generator ──
-function getPromoCardHtml(type = 'image') {
-  return `
-    <div class="results-promo-banner" data-auto-favicon="https://ishara-madu.github.io/online-image-converter/">
-      <div class="results-promo-badge-row">
-        <span class="results-promo-tag">
-          Recommended Free Tool
-        </span>
-        <span class="badge-featured">100% Free &amp; Fast</span>
-      </div>
-      <div class="results-promo-body">
-        <div class="results-promo-icon-box">
-          <img src="https://ishara-madu.github.io/online-image-converter/favicon.ico"
-            onerror="this.onerror=null; this.src='https://www.google.com/s2/favicons?domain=ishara-madu.github.io&amp;sz=64';"
-            alt="Online Image Converter Favicon"
-            class="tool-favicon-img" width="26" height="26" loading="lazy" />
+  async function processAllVideos() {
+    if (!queue.length || !videoEngine || isBusy) return;
+    isBusy = true;
+    tunerContainer.classList.add('hidden');
+    statusContainer.classList.remove('hidden');
+    resultsArea.classList.add('hidden');
+    smoothScrollTo(statusContainer);
+
+    let failed = 0;
+    for (let i = 0; i < queue.length; i++) {
+      const item = queue[i];
+      if (statusTitle) statusTitle.textContent = `Processing video ${i + 1} of ${queue.length}: ${item.name}`;
+      try {
+        item.status = 'processing';
+        renderQueueList();
+        const res = await videoEngine.process(item.file, {
+          ...item.settings,
+          onProgress: ({ progress }) => {
+            const overall = ((i + progress) / queue.length) * 100;
+            const pct = Math.round(overall);
+            progressBar.style.width = `${pct}%`;
+            progressText.textContent = `Video ${i + 1}/${queue.length} (${Math.round(progress * 100)}%) — Total ${pct}%`;
+          }
+        });
+        if (item.resultUrl) URL.revokeObjectURL(item.resultUrl);
+        if (item.originalUrl) URL.revokeObjectURL(item.originalUrl);
+        item.resultBlob = res.blob;
+        item.resultUrl = res.url;
+        item.originalUrl = res.originalUrl;
+        item.outputName = replaceExt(item.name, res.ext || 'mp4');
+        item.status = 'done';
+      } catch (err) {
+        console.error('Batch video error:', item.name, err);
+        item.status = 'error';
+        failed++;
+      }
+      renderQueueList();
+    }
+
+    isBusy = false;
+    statusContainer.classList.add('hidden');
+    tunerContainer.classList.remove('hidden');
+    syncActionButtons();
+    renderBatchVideoResults(failed);
+  }
+
+  function renderBatchVideoResults(failed = 0) {
+    const doneItems = queue.filter(i => i.status === 'done' && i.resultBlob);
+    if (!doneItems.length) {
+      showToast('No videos could be processed.', 'error');
+      return;
+    }
+    resultsArea.classList.remove('hidden');
+    resultsArea.innerHTML = `
+      <div class="result-card">
+        <div class="batch-result-header">
+          <div>
+            <h3 class="result-title">Batch Complete: ${doneItems.length} of ${queue.length} Videos Cleaned</h3>
+            <p class="result-sub">${failed > 0 ? `${failed} failed. ` : ''}Audio preserved &amp; ready for download.</p>
+          </div>
+          <div class="result-actions-inline">
+            <button type="button" class="btn btn-success" id="btn-video-res-zip">
+              <iconify-icon icon="ph:file-zip-bold" width="17"></iconify-icon> Download All as ZIP (${doneItems.length})
+            </button>
+            <button type="button" class="btn btn-secondary" id="btn-video-batch-reset">
+              <iconify-icon icon="ph:arrows-clockwise" width="16"></iconify-icon> New Batch
+            </button>
+          </div>
         </div>
-        <div class="results-promo-info">
-          <h4 class="results-promo-title">Convert image formats with Online Image Converter</h4>
-          <p class="results-promo-desc">Batch convert your cleaned files to WebP, PNG, JPG, AVIF, or GIF with lossless quality right in your browser.</p>
+        <div class="batch-results-grid">
+          ${doneItems.map(item => `
+            <div class="batch-result-item">
+              <video src="${item.resultUrl}" controls playsinline class="batch-result-video"></video>
+              <div class="batch-result-info">
+                <span class="batch-result-name" title="${escapeHtml(item.outputName)}">${escapeHtml(item.outputName)}</span>
+                <span class="batch-result-dims">${item.width}×${item.height}px</span>
+              </div>
+              <button type="button" class="btn btn-primary btn-sm" data-batch-dl="${item.id}">
+                <iconify-icon icon="ph:download-simple-bold" width="14"></iconify-icon> Download
+              </button>
+            </div>
+          `).join('')}
         </div>
-        <a href="https://ishara-madu.github.io/online-image-converter/" target="_blank" rel="noopener noreferrer" class="results-promo-btn">
-          <span>Try Image Converter</span>
-          <iconify-icon icon="ph:arrow-square-out-bold" width="16"></iconify-icon>
-        </a>
       </div>
-    </div>
-  `;
+    `;
+
+    document.getElementById('btn-video-res-zip')?.addEventListener('click', downloadVideosAsZip);
+    document.getElementById('btn-video-batch-reset')?.addEventListener('click', resetAll);
+    resultsArea.querySelectorAll('[data-batch-dl]').forEach(btn => {
+      btn.addEventListener('click', () => {
+        const item = queue.find(i => i.id === Number(btn.dataset.batchDl));
+        if (item?.resultUrl) triggerDownload(item.resultUrl, item.outputName);
+      });
+    });
+    smoothScrollTo(resultsArea);
+  }
+
+  async function downloadVideosAsZip() {
+    const doneItems = queue.filter(i => i.status === 'done' && i.resultBlob);
+    if (!doneItems.length) return;
+    try {
+      const zipBlob = await createZipBlob(doneItems.map(i => ({ name: i.outputName, blob: i.resultBlob })));
+      const zipUrl = URL.createObjectURL(zipBlob);
+      triggerDownload(zipUrl, 'gemini-cleaned-videos.zip');
+      setTimeout(() => URL.revokeObjectURL(zipUrl), 10000);
+    } catch (err) {
+      console.error('ZIP creation failed:', err);
+      showToast('Failed to build ZIP archive: ' + (err.message || err), 'error');
+    }
+  }
+
+  btnProcessAll?.addEventListener('click', processAllVideos);
+  btnDownloadZip?.addEventListener('click', downloadVideosAsZip);
 }
 
 // ── GitHub Star Count Fetcher ──
@@ -2156,7 +2954,6 @@ document.addEventListener('DOMContentLoaded', () => {
   initMobileMenu();
   initAutoFavicons();
 });
-fetchGitHubStars();
 
 // ── Automatic Favicon Resolver for Tools ──
 function initAutoFavicons() {

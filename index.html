@@ -11,18 +11,15 @@
     content="gemini watermark remover, gemini logo remover, remove gemini watermark, gemini watermark remover video, gemini video watermark remover, gemini watermark remover free, remove gemini watermark from video, gemini remove watermark, gemini logo remover from video, remove watermark gemini, google flow watermark remover, gemini omni watermark remover, nano banana watermark remover, veo 3 watermark remover" />
   <meta name="robots" content="index, follow" />
   <meta name="author" content="Ishara M." />
-  <meta name="theme-color" content="#ffffff" />
+  <meta name="theme-color" content="#090b10" />
   <meta name="apple-mobile-web-app-capable" content="yes" />
-  <meta name="apple-mobile-web-app-status-bar-style" content="default" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
   <meta name="apple-mobile-web-app-title" content="Gemini Remover" />
-  <link rel="icon" type="image/png"
-    href="https://ishara-madu.github.io/gemini-watermark-remover/assets/favicon-96x96.png" sizes="96x96" />
-  <link rel="icon" type="image/svg+xml"
-    href="https://ishara-madu.github.io/gemini-watermark-remover/assets/favicon.svg" />
-  <link rel="shortcut icon" href="https://ishara-madu.github.io/gemini-watermark-remover/assets/favicon.ico" />
-  <link rel="apple-touch-icon" sizes="180x180"
-    href="https://ishara-madu.github.io/gemini-watermark-remover/assets/apple-touch-icon.png" />
-  <link rel="manifest" href="https://ishara-madu.github.io/gemini-watermark-remover/assets/site.webmanifest" />
+  <link rel="icon" type="image/png" href="./assets/favicon-96x96.png" sizes="96x96" />
+  <link rel="icon" type="image/svg+xml" href="./assets/favicon.svg" />
+  <link rel="shortcut icon" href="./assets/favicon.ico" />
+  <link rel="apple-touch-icon" sizes="180x180" href="./assets/apple-touch-icon.png" />
+  <link rel="manifest" href="./assets/site.webmanifest" />
 
   <link rel="canonical" href="https://ishara-madu.github.io/gemini-watermark-remover/" />
 
@@ -467,56 +464,87 @@
 
     <!-- Image Removal Panel -->
     <section id="panel-image" class="card">
-      <div id="img-dropzone" class="dropzone">
+      <div id="img-dropzone" class="dropzone" tabindex="0" role="button" aria-label="Upload Gemini or Google Flow images">
         <div class="dropzone-icon">
           <iconify-icon icon="ph:upload-simple-bold"></iconify-icon>
         </div>
-        <p class="dropzone-title">Upload or drag your Gemini or Nano Banana Image</p>
-        <p class="dropzone-sub">Supports PNG, JPG, WebP</p>
-        <input id="img-input" type="file" accept="image/*" class="hidden" />
+        <p class="dropzone-title">Drop or select Gemini &amp; Google Flow Images</p>
+        <p class="dropzone-sub">Supports PNG, JPG, WebP • Single or Batch Upload • 100% Client-Side</p>
+      </div>
+      <input id="img-input" type="file" accept="image/png,image/jpeg,image/webp,image/*" multiple class="hidden" />
+
+      <!-- Batch Queue Bar (Images) -->
+      <div id="img-batch-bar" class="batch-bar hidden">
+        <div class="batch-bar-header">
+          <div class="batch-bar-title-wrap">
+            <iconify-icon icon="ph:stack-bold" width="18"></iconify-icon>
+            <span id="img-batch-count" class="batch-bar-title">Queue (0 files)</span>
+          </div>
+          <div class="batch-bar-controls">
+            <label class="batch-sync-toggle" title="Apply current sliders to all queued images">
+              <input type="checkbox" id="chk-img-sync-all" />
+              <span>Sync sliders to all</span>
+            </label>
+            <button id="btn-img-add-more" type="button" class="btn btn-secondary btn-sm">
+              <iconify-icon icon="ph:plus-bold" width="14"></iconify-icon> Add Files
+            </button>
+            <button id="btn-img-clear-all" type="button" class="btn btn-secondary btn-sm btn-danger-ghost">
+              <iconify-icon icon="ph:trash-bold" width="14"></iconify-icon> Clear
+            </button>
+          </div>
+        </div>
+        <div id="img-queue-list" class="batch-queue-list"></div>
       </div>
 
-      <!-- Image Staging Card (After Upload, Before Tuner) -->
-      <div id="img-staging-card" class="staging-card hidden">
-        <div class="checker staging-preview-box">
-          <img id="img-staging-preview" src="" alt="Uploaded Gemini Image" />
-        </div>
-        <div class="staging-meta">
-          <p id="img-staging-filename" class="staging-filename"></p>
-          <p id="img-staging-dims" class="staging-dims"></p>
-        </div>
-        <div class="staging-actions">
-          <button id="btn-img-auto-detect" type="button" class="btn btn-primary">
-            <iconify-icon icon="ph:sparkle-bold" width="18"></iconify-icon>
-            <span>Try Auto Detect</span>
-          </button>
-          <button id="btn-img-change-file" type="button" class="btn btn-secondary text-xs">
-            <iconify-icon icon="ph:arrows-clockwise" width="16"></iconify-icon>
-            <span>Change Image</span>
-          </button>
-        </div>
-      </div>
-
-      <!-- Image Tuner & Live Preview Container -->
+      <!-- Image Tuner & Live Before/After Preview Container -->
       <div id="img-tuner-container" class="tuner-container hidden">
-        <div id="img-detect-badge" class="detect-badge hidden"></div>
+        <div class="tuner-top-bar">
+          <div id="img-detect-badge" class="detect-badge hidden"></div>
+          <div class="preview-toolbar">
+            <div class="view-mode-group" role="group" aria-label="Preview mode">
+              <button type="button" class="view-mode-btn active" data-view="split" data-panel="img">Split</button>
+              <button type="button" class="view-mode-btn" data-view="side" data-panel="img">Side-by-Side</button>
+              <button type="button" class="view-mode-btn" data-view="after" data-panel="img">After Only</button>
+            </div>
+            <label class="guide-toggle">
+              <input type="checkbox" id="chk-img-guide-box" checked />
+              <span>Mask Box</span>
+            </label>
+          </div>
+        </div>
+
         <div class="tuner-preview-row">
           <div class="tuner-canvas-box main-box">
             <span class="canvas-title">
-              <iconify-icon icon="ph:frame-corners" width="14"></iconify-icon>
-              Preview (Full Frame)
+              <iconify-icon icon="ph:split-horizontal-bold" width="14"></iconify-icon>
+              Live Before / After Preview <span id="img-active-name" class="active-file-chip"></span>
             </span>
-            <div class="canvas-wrapper">
-              <canvas id="img-main-canvas"></canvas>
+
+            <!-- Interactive Split Compare Stage -->
+            <div id="img-compare-stage" class="compare-stage checker" data-view="split">
+              <div class="compare-pane compare-before-pane">
+                <span class="compare-pill pill-before">Before</span>
+                <canvas id="img-before-canvas"></canvas>
+              </div>
+              <div class="compare-pane compare-after-pane" id="img-after-pane">
+                <span class="compare-pill pill-after">After</span>
+                <canvas id="img-main-canvas"></canvas>
+              </div>
+              <div class="compare-divider" id="img-compare-divider" role="slider" aria-label="Before and after comparison slider" aria-valuemin="0" aria-valuemax="100" aria-valuenow="50" tabindex="0">
+                <div class="compare-handle">
+                  <iconify-icon icon="ph:arrows-left-right-bold" width="14"></iconify-icon>
+                </div>
+              </div>
             </div>
           </div>
+
           <div class="tuner-canvas-box zoom-box">
             <div class="zoom-card">
               <span class="canvas-title text-blue-600">
                 <iconify-icon icon="ph:magnifying-glass-plus" width="14"></iconify-icon>
                 Zoomed Original
               </span>
-              <div class="canvas-wrapper">
+              <div class="canvas-wrapper checker">
                 <canvas id="img-zoom-canvas" width="200" height="200"></canvas>
               </div>
             </div>
@@ -525,7 +553,7 @@
                 <iconify-icon icon="ph:check-circle" width="14"></iconify-icon>
                 Zoomed Cleaned
               </span>
-              <div class="canvas-wrapper">
+              <div class="canvas-wrapper checker">
                 <canvas id="img-zoom-cleaned-canvas" width="200" height="200"></canvas>
               </div>
             </div>
@@ -534,13 +562,19 @@
 
         <!-- Quick Select Model Presets -->
         <div class="tuner-preset-row">
-          <span class="tuner-preset-label">Model Preset:</span>
+          <span class="tuner-preset-label">Quick Presets:</span>
           <div class="tuner-preset-buttons">
             <button type="button" class="btn-preset active" data-preset="new" id="btn-preset-img-nano">
-              <iconify-icon icon="ph:sparkle-bold"></iconify-icon> Gemini / Nano Banana (Adaptive)
+              <iconify-icon icon="ph:sparkle-bold"></iconify-icon> Gemini / Nano Banana (Bottom-Right)
+            </button>
+            <button type="button" class="btn-preset" data-preset="flow" id="btn-preset-img-flow">
+              <iconify-icon icon="ph:film-slate-bold"></iconify-icon> Google Flow / Veo Frame
             </button>
             <button type="button" class="btn-preset" data-preset="classic" id="btn-preset-img-classic">
-              <iconify-icon icon="ph:corners-out"></iconify-icon> Classic Corner (Fixed)
+              <iconify-icon icon="ph:corners-out"></iconify-icon> Gemini Classic Corner
+            </button>
+            <button type="button" class="btn-preset btn-preset-auto" id="btn-img-redetect">
+              <iconify-icon icon="ph:scan-bold"></iconify-icon> Auto-Detect
             </button>
           </div>
         </div>
@@ -548,28 +582,28 @@
         <div class="tuner-sliders mt-2">
           <div class="slider-group">
             <div class="tuner-slider-label">
-              <span>Strength (Gain)</span>
+              <span>Opacity / Alpha Strength</span>
               <span id="lbl-img-gain">0.60x</span>
             </div>
             <input type="range" id="slider-img-gain" min="0.1" max="3" step="0.05" value="0.6" />
           </div>
           <div class="slider-group">
             <div class="tuner-slider-label">
-              <span>Size Scale</span>
+              <span>Scale / Size</span>
               <span id="lbl-img-scale">1.00x</span>
             </div>
-            <input type="range" id="slider-img-scale" min="0.5" max="2" step="0.05" value="1.0" />
+            <input type="range" id="slider-img-scale" min="0.5" max="2.5" step="0.05" value="1.0" />
           </div>
           <div class="slider-group">
             <div class="tuner-slider-label">
-              <span>Position X</span>
+              <span>X Offset</span>
               <span id="lbl-img-offset-x">-128px</span>
             </div>
             <input type="range" id="slider-img-offset-x" min="-250" max="150" step="1" value="-128" />
           </div>
           <div class="slider-group">
             <div class="tuner-slider-label">
-              <span>Position Y</span>
+              <span>Y Offset</span>
               <span id="lbl-img-offset-y">-128px</span>
             </div>
             <input type="range" id="slider-img-offset-y" min="-250" max="150" step="1" value="-128" />
@@ -577,16 +611,28 @@
         </div>
 
         <div class="tuner-actions">
-          <button id="btn-img-change-file-tuner" class="btn btn-secondary text-xs" type="button">
-            <iconify-icon icon="ph:arrows-clockwise"></iconify-icon> Change Image
-          </button>
-          <button id="btn-img-reset-sliders" class="btn btn-secondary text-xs">
+          <button id="btn-img-reset-sliders" class="btn btn-secondary" type="button">
             <iconify-icon icon="ph:arrow-counter-clockwise"></iconify-icon> Reset Sliders
           </button>
-          <button id="btn-img-export" class="btn btn-primary">
-            <iconify-icon icon="ph:eraser"></iconify-icon> Remove &amp; Export Image
+          <button id="btn-img-export" class="btn btn-primary" type="button">
+            <iconify-icon icon="ph:download-simple-bold"></iconify-icon> Clean &amp; Download PNG
+          </button>
+          <button id="btn-img-process-all" class="btn btn-primary hidden" type="button">
+            <iconify-icon icon="ph:sparkle-bold"></iconify-icon> Clean All (<span id="img-process-count">0</span>)
+          </button>
+          <button id="btn-img-download-zip" class="btn btn-success hidden" type="button">
+            <iconify-icon icon="ph:file-zip-bold"></iconify-icon> Download All as ZIP
           </button>
         </div>
+      </div>
+
+      <!-- Image Batch Progress -->
+      <div id="img-status" class="hidden mt-4 text-center">
+        <p class="mb-2">Cleaning images locally...</p>
+        <div class="progress-bar-container">
+          <div id="img-progress-bar" class="progress-bar-fill"></div>
+        </div>
+        <p id="img-progress-text" class="progress-text">0%</p>
       </div>
 
       <div id="img-results" class="hidden mt-4"></div>
@@ -594,56 +640,91 @@
 
     <!-- Video Removal Panel -->
     <section id="panel-video" class="card hidden">
-      <div id="video-dropzone" class="dropzone">
+      <div id="video-compat-banner" class="compat-banner hidden">
+        <iconify-icon icon="ph:warning-circle-bold" width="18"></iconify-icon>
+        <span>Your browser does not support WebCodecs (<code>VideoEncoder</code> / <code>VideoDecoder</code>). Please use Chrome, Edge, or a recent Chromium/Safari browser for local video export.</span>
+      </div>
+
+      <div id="video-dropzone" class="dropzone" tabindex="0" role="button" aria-label="Upload Gemini, Google Flow, or Veo videos">
         <div class="dropzone-icon">
           <iconify-icon icon="ph:video-bold"></iconify-icon>
         </div>
-        <p class="dropzone-title">Upload or drag a Gemini Omni, Google Flow, or Veo video</p>
-        <p class="dropzone-sub">Supports MP4, WebM, MOV</p>
-        <input id="video-input" type="file" accept="video/*" class="hidden" />
+        <p class="dropzone-title">Drop or select Google Flow, Veo, or Gemini Videos</p>
+        <p class="dropzone-sub">Supports MP4, MOV, WebM • Single or Batch Upload • Original Audio Preserved</p>
+      </div>
+      <input id="video-input" type="file" accept="video/mp4,video/quicktime,video/webm,video/*" multiple class="hidden" />
+
+      <!-- Batch Queue Bar (Videos) -->
+      <div id="video-batch-bar" class="batch-bar hidden">
+        <div class="batch-bar-header">
+          <div class="batch-bar-title-wrap">
+            <iconify-icon icon="ph:film-strip-bold" width="18"></iconify-icon>
+            <span id="video-batch-count" class="batch-bar-title">Queue (0 videos)</span>
+          </div>
+          <div class="batch-bar-controls">
+            <label class="batch-sync-toggle" title="Apply current sliders to all queued videos">
+              <input type="checkbox" id="chk-video-sync-all" />
+              <span>Sync sliders to all</span>
+            </label>
+            <button id="btn-video-add-more" type="button" class="btn btn-secondary btn-sm">
+              <iconify-icon icon="ph:plus-bold" width="14"></iconify-icon> Add Videos
+            </button>
+            <button id="btn-video-clear-all" type="button" class="btn btn-secondary btn-sm btn-danger-ghost">
+              <iconify-icon icon="ph:trash-bold" width="14"></iconify-icon> Clear
+            </button>
+          </div>
+        </div>
+        <div id="video-queue-list" class="batch-queue-list"></div>
       </div>
 
-      <!-- Video Staging Card (After Upload, Before Tuner) -->
-      <div id="video-staging-card" class="staging-card hidden">
-        <div class="checker staging-preview-box">
-          <img id="video-staging-preview" src="" alt="Uploaded Video Preview" />
-        </div>
-        <div class="staging-meta">
-          <p id="video-staging-filename" class="staging-filename"></p>
-          <p id="video-staging-dims" class="staging-dims"></p>
-        </div>
-        <div class="staging-actions">
-          <button id="btn-video-auto-detect" type="button" class="btn btn-primary">
-            <iconify-icon icon="ph:sparkle-bold" width="18"></iconify-icon>
-            <span>Try Auto Detect</span>
-          </button>
-          <button id="btn-video-change-file" type="button" class="btn btn-secondary text-xs">
-            <iconify-icon icon="ph:arrows-clockwise" width="16"></iconify-icon>
-            <span>Change Video</span>
-          </button>
-        </div>
-      </div>
-
-      <!-- Video Tuner & Live Preview Container -->
+      <!-- Video Tuner & Live Before/After Frame Preview Container -->
       <div id="video-tuner-container" class="tuner-container hidden">
-        <div id="video-detect-badge" class="detect-badge hidden"></div>
+        <div class="tuner-top-bar">
+          <div id="video-detect-badge" class="detect-badge hidden"></div>
+          <div class="preview-toolbar">
+            <div class="view-mode-group" role="group" aria-label="Video frame preview mode">
+              <button type="button" class="view-mode-btn active" data-view="split" data-panel="video">Split</button>
+              <button type="button" class="view-mode-btn" data-view="side" data-panel="video">Side-by-Side</button>
+              <button type="button" class="view-mode-btn" data-view="after" data-panel="video">After Only</button>
+            </div>
+            <label class="guide-toggle">
+              <input type="checkbox" id="chk-video-guide-box" checked />
+              <span>Mask Box</span>
+            </label>
+          </div>
+        </div>
+
         <div class="tuner-preview-row">
           <div class="tuner-canvas-box main-box">
             <span class="canvas-title">
-              <iconify-icon icon="ph:frame-corners" width="14"></iconify-icon>
-              Preview (Full Frame)
+              <iconify-icon icon="ph:split-horizontal-bold" width="14"></iconify-icon>
+              Live Frame Before / After Preview <span id="video-active-name" class="active-file-chip"></span>
             </span>
-            <div class="canvas-wrapper">
-              <canvas id="video-main-canvas"></canvas>
+
+            <div id="video-compare-stage" class="compare-stage checker" data-view="split">
+              <div class="compare-pane compare-before-pane">
+                <span class="compare-pill pill-before">Before</span>
+                <canvas id="video-before-canvas"></canvas>
+              </div>
+              <div class="compare-pane compare-after-pane" id="video-after-pane">
+                <span class="compare-pill pill-after">After</span>
+                <canvas id="video-main-canvas"></canvas>
+              </div>
+              <div class="compare-divider" id="video-compare-divider" role="slider" aria-label="Video frame before and after comparison slider" aria-valuemin="0" aria-valuemax="100" aria-valuenow="50" tabindex="0">
+                <div class="compare-handle">
+                  <iconify-icon icon="ph:arrows-left-right-bold" width="14"></iconify-icon>
+                </div>
+              </div>
             </div>
           </div>
+
           <div class="tuner-canvas-box zoom-box">
             <div class="zoom-card">
               <span class="canvas-title text-blue-600">
                 <iconify-icon icon="ph:magnifying-glass-plus" width="14"></iconify-icon>
                 Zoomed Original
               </span>
-              <div class="canvas-wrapper">
+              <div class="canvas-wrapper checker">
                 <canvas id="video-zoom-canvas" width="200" height="200"></canvas>
               </div>
             </div>
@@ -652,7 +733,7 @@
                 <iconify-icon icon="ph:check-circle" width="14"></iconify-icon>
                 Zoomed Cleaned
               </span>
-              <div class="canvas-wrapper">
+              <div class="canvas-wrapper checker">
                 <canvas id="video-zoom-cleaned-canvas" width="200" height="200"></canvas>
               </div>
             </div>
@@ -661,16 +742,19 @@
 
         <!-- Quick Select Video Model Presets -->
         <div class="tuner-preset-row">
-          <span class="tuner-preset-label">Model Preset:</span>
+          <span class="tuner-preset-label">Quick Presets:</span>
           <div class="tuner-preset-buttons">
             <button type="button" class="btn-preset active" data-preset="veo" id="btn-preset-vid-omni">
-              <iconify-icon icon="ph:video-camera-bold"></iconify-icon> Gemini Omni &amp; Flow (Adaptive)
+              <iconify-icon icon="ph:video-camera-bold"></iconify-icon> Google Flow / Gemini Omni (Bottom-Right)
             </button>
             <button type="button" class="btn-preset" data-preset="corner" id="btn-preset-vid-veo">
-              <iconify-icon icon="ph:corners-out"></iconify-icon> Veo (Corner)
+              <iconify-icon icon="ph:corners-out"></iconify-icon> Google Veo (Corner)
             </button>
             <button type="button" class="btn-preset" data-preset="sparkle" id="btn-preset-vid-sparkle">
-              <iconify-icon icon="ph:sparkle-bold"></iconify-icon> Standard Sparkle
+              <iconify-icon icon="ph:sparkle-bold"></iconify-icon> Gemini Sparkle
+            </button>
+            <button type="button" class="btn-preset btn-preset-auto" id="btn-video-redetect">
+              <iconify-icon icon="ph:scan-bold"></iconify-icon> Auto-Detect
             </button>
           </div>
         </div>
@@ -678,28 +762,28 @@
         <div class="tuner-sliders mt-2">
           <div class="slider-group">
             <div class="tuner-slider-label">
-              <span>Strength (Gain)</span>
+              <span>Opacity / Alpha Strength</span>
               <span id="lbl-video-gain">0.60x</span>
             </div>
             <input type="range" id="slider-video-gain" min="0.1" max="3" step="0.05" value="0.6" />
           </div>
           <div class="slider-group">
             <div class="tuner-slider-label">
-              <span>Size Scale</span>
+              <span>Scale / Size</span>
               <span id="lbl-video-scale">1.00x</span>
             </div>
-            <input type="range" id="slider-video-scale" min="0.5" max="2" step="0.05" value="1.0" />
+            <input type="range" id="slider-video-scale" min="0.5" max="2.5" step="0.05" value="1.0" />
           </div>
           <div class="slider-group">
             <div class="tuner-slider-label">
-              <span>Position X</span>
+              <span>X Offset</span>
               <span id="lbl-video-offset-x">-24px</span>
             </div>
             <input type="range" id="slider-video-offset-x" min="-150" max="150" step="1" value="-24" />
           </div>
           <div class="slider-group">
             <div class="tuner-slider-label">
-              <span>Position Y</span>
+              <span>Y Offset</span>
               <span id="lbl-video-offset-y">-24px</span>
             </div>
             <input type="range" id="slider-video-offset-y" min="-150" max="150" step="1" value="-24" />
@@ -707,21 +791,24 @@
         </div>
 
         <div class="tuner-actions">
-          <button id="btn-video-change-file-tuner" class="btn btn-secondary text-xs" type="button">
-            <iconify-icon icon="ph:arrows-clockwise"></iconify-icon> Change Video
-          </button>
-          <button id="btn-video-reset-sliders" class="btn btn-secondary text-xs">
+          <button id="btn-video-reset-sliders" class="btn btn-secondary" type="button">
             <iconify-icon icon="ph:arrow-counter-clockwise"></iconify-icon> Reset Sliders
           </button>
-          <button id="btn-video-export" class="btn btn-primary">
-            <iconify-icon icon="ph:eraser"></iconify-icon> Remove &amp; Export Video MP4
+          <button id="btn-video-export" class="btn btn-primary" type="button">
+            <iconify-icon icon="ph:download-simple-bold"></iconify-icon> Remove &amp; Export Video
+          </button>
+          <button id="btn-video-process-all" class="btn btn-primary hidden" type="button">
+            <iconify-icon icon="ph:sparkle-bold"></iconify-icon> Process All (<span id="video-process-count">0</span>)
+          </button>
+          <button id="btn-video-download-zip" class="btn btn-success hidden" type="button">
+            <iconify-icon icon="ph:file-zip-bold"></iconify-icon> Download All as ZIP
           </button>
         </div>
       </div>
 
       <!-- Processing Progress -->
       <div id="video-status" class="hidden mt-4 text-center">
-        <p class="mb-2">Cleaning &amp; Encoding Video...</p>
+        <p id="video-status-title" class="mb-2">Cleaning &amp; Encoding Video...</p>
         <div class="progress-bar-container">
           <div id="video-progress-bar" class="progress-bar-fill"></div>
         </div>
@@ -1413,37 +1500,6 @@
   </main>
 
   <script src="./main.js"></script>
-  <!-- BuyMeACoffee Widget (Lazy Loaded for Optimal Core Web Vitals) -->
-  <script>
-    (function () {
-      function loadBMCWidget() {
-        if (window.__bmcWidgetLoaded) return;
-        window.__bmcWidgetLoaded = true;
-        var bmc = document.createElement('script');
-        bmc.setAttribute('data-name', 'BMC-Widget');
-        bmc.setAttribute('data-cfasync', 'false');
-        bmc.src = 'https://cdnjs.buymeacoffee.com/1.0.0/widget.prod.min.js';
-        bmc.setAttribute('data-id', 'ishara.madu');
-        bmc.setAttribute('data-description', 'Support me on Buy me a coffee!');
-        bmc.setAttribute('data-message', '');
-        bmc.setAttribute('data-color', '#FF502B');
-        bmc.setAttribute('data-position', 'Right');
-        bmc.setAttribute('data-x_margin', '18');
-        bmc.setAttribute('data-y_margin', '18');
-        document.body.appendChild(bmc);
-      }
-      if (document.readyState === 'complete') {
-        setTimeout(loadBMCWidget, 2000);
-      } else {
-        window.addEventListener('load', function () {
-          setTimeout(loadBMCWidget, 2000);
-        });
-      }
-      ['scroll', 'touchstart', 'mousemove', 'keydown'].forEach(function (e) {
-        window.addEventListener(e, loadBMCWidget, { once: true, passive: true });
-      });
-    })();
-  </script>
 </body>
 
 </html>
