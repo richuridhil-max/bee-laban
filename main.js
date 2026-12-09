@@ -113,26 +113,36 @@ function buildAlpha(bgSource, roi, wm, gain, subX = 0, subY = 0) {
   return buildAlphaMaps(bgSource, roi, wm, gain, subX, subY).alphaMap;
 }
 
-// Precompute asymmetric contour ring mask (wider outward for compression halos/drop-shadows, tight inward to keep interior texture)
+// Precompute contour ring mask + full star/halo footprint for residual-free cleanup
 function buildEdgeRingMask(rawAlphaMap, width, height, wmSize) {
   const total = width * height;
   let maxRaw = 0;
   for (let i = 0; i < total; i++) {
     if (rawAlphaMap[i] > maxRaw) maxRaw = rawAlphaMap[i];
   }
-  if (maxRaw <= 0.01) return { ringMask: new Float32Array(total), searchRad: 5 };
+  if (maxRaw <= 0.01) {
+    return {
+      ringMask: new Float32Array(total),
+      haloMask: new Uint8Array(total),
+      starMask: new Uint8Array(total),
+      searchRad: 5
+    };
+  }
 
   const normArr = new Float32Array(total);
   const seed = new Uint8Array(total);
+  const starMask = new Uint8Array(total);
   for (let i = 0; i < total; i++) {
-    normArr[i] = rawAlphaMap[i] / maxRaw;
+    const na = rawAlphaMap[i] / maxRaw;
+    normArr[i] = na;
+    if (na >= 0.015) starMask[i] = 1;
   }
 
   for (let r = 0; r < height; r++) {
     for (let c = 0; c < width; c++) {
       const idx = r * width + c;
       const normA = normArr[idx];
-      if (normA >= 0.02 && normA <= 0.88) {
+      if (normA >= 0.015 && normA <= 0.88) {
         seed[idx] = 1;
         continue;
       }
@@ -146,12 +156,13 @@ function buildEdgeRingMask(rawAlphaMap, width, height, wmSize) {
     }
   }
 
-  const outwardRad = Math.max(4, Math.min(6, Math.round((wmSize || 96) / 22)));
+  const outwardRad = Math.max(4, Math.min(7, Math.round((wmSize || 96) / 18)));
   const inwardRad = Math.max(2, Math.min(3, Math.round((wmSize || 96) / 40)));
   const outSq = outwardRad * outwardRad;
   const outCoreSq = (outwardRad - 1) * (outwardRad - 1);
   const inSq = inwardRad * inwardRad;
   const ringMask = new Float32Array(total);
+  const haloMask = new Uint8Array(starMask);
 
   for (let r = 0; r < height; r++) {
     for (let c = 0; c < width; c++) {
@@ -167,8 +178,8 @@ function buildEdgeRingMask(rawAlphaMap, width, height, wmSize) {
           const d2 = dr * dr + dc * dc;
           if (d2 > outSq) continue;
           const nIdx = nr * width + nc;
+          haloMask[nIdx] = 1;
           const nNorm = normArr[nIdx];
-          // Limit inward expansion into solid core so interior texture stays sharp
           if (nNorm > 0.88 && d2 > inSq) continue;
           const w = (nNorm > 0.88 || d2 <= outCoreSq) ? 1.0 : 0.78;
           if (w > ringMask[nIdx]) ringMask[nIdx] = w;
@@ -177,42 +188,175 @@ function buildEdgeRingMask(rawAlphaMap, width, height, wmSize) {
     }
   }
 
-  return { ringMask, searchRad: outwardRad + 3 };
+  return { ringMask, haloMask, starMask, searchRad: outwardRad + 3 };
 }
 
-function cleanupWatermarkEdgeOutline(imageData, ringData, position, strength = 1.0) {
+function cleanupWatermarkEdgeOutline(imageData, ringData, position, strength = 1.0, isVideo = false) {
   if (!(strength > 0) || !ringData) return;
-  const { ringMask, searchRad } = ringData;
+  const { ringMask, haloMask, starMask, searchRad } = ringData;
   const { x: x0, y: y0, width: w, height: h } = position;
   const imgW = imageData.width;
   const data = imageData.data;
   const total = w * h;
 
-  const maskedIndices = [];
+  const haloIndices = [];
+  const ringIndices = [];
+  const coreIndices = [];
   const origR = new Float32Array(total);
   const origG = new Float32Array(total);
   const origB = new Float32Array(total);
-  const bufR = new Float32Array(total);
-  const bufG = new Float32Array(total);
-  const bufB = new Float32Array(total);
+  const hR = new Float32Array(total);
+  const hG = new Float32Array(total);
+  const hB = new Float32Array(total);
 
   for (let r = 0; r < h; r++) {
     for (let c = 0; c < w; c++) {
       const idx = r * w + c;
       const off = ((y0 + r) * imgW + (x0 + c)) * 4;
-      origR[idx] = bufR[idx] = data[off];
-      origG[idx] = bufG[idx] = data[off + 1];
-      origB[idx] = bufB[idx] = data[off + 2];
-      if (ringMask[idx] > 0) {
-        maskedIndices.push(idx);
+      origR[idx] = hR[idx] = data[off];
+      origG[idx] = hG[idx] = data[off + 1];
+      origB[idx] = hB[idx] = data[off + 2];
+      if (haloMask[idx]) haloIndices.push(idx);
+      if (ringMask[idx] > 0) ringIndices.push(idx);
+      else if (starMask[idx]) coreIndices.push(idx);
+    }
+  }
+  if (!haloIndices.length) return;
+
+  // Step 1: Solve smooth exterior harmonic reference H_bg across haloMask (used to detect any residual gain bias)
+  for (let i = 0; i < haloIndices.length; i++) {
+    const idx = haloIndices[i];
+    const r = (idx / w) | 0;
+    const c = idx - r * w;
+    const rad = searchRad + 4;
+    const rMin = Math.max(0, r - rad);
+    const rMax = Math.min(h - 1, r + rad);
+    const cMin = Math.max(0, c - rad);
+    const cMax = Math.min(w - 1, c + rad);
+    let sR = 0, sG = 0, sB = 0, sW = 0;
+    for (let nr = rMin; nr <= rMax; nr++) {
+      const dr = nr - r;
+      for (let nc = cMin; nc <= cMax; nc++) {
+        const nIdx = nr * w + nc;
+        if (haloMask[nIdx]) continue;
+        const dc = nc - c;
+        const wt = 1.0 / (dr * dr + dc * dc + 0.5);
+        sR += origR[nIdx] * wt;
+        sG += origG[nIdx] * wt;
+        sB += origB[nIdx] * wt;
+        sW += wt;
+      }
+    }
+    if (sW > 0) {
+      hR[idx] = sR / sW;
+      hG[idx] = sG / sW;
+      hB[idx] = sB / sW;
+    }
+  }
+
+  const nextR = new Float32Array(haloIndices.length);
+  const nextG = new Float32Array(haloIndices.length);
+  const nextB = new Float32Array(haloIndices.length);
+  const bgIters = isVideo ? 12 : 20;
+
+  for (let iter = 0; iter < bgIters; iter++) {
+    for (let i = 0; i < haloIndices.length; i++) {
+      const idx = haloIndices[i];
+      const r = (idx / w) | 0;
+      const c = idx - r * w;
+      let sR = 0, sG = 0, sB = 0, sW = 0;
+      for (let dr = -1; dr <= 1; dr++) {
+        const nr = r + dr;
+        if (nr < 0 || nr >= h) continue;
+        for (let dc = -1; dc <= 1; dc++) {
+          if (dr === 0 && dc === 0) continue;
+          const nc = c + dc;
+          if (nc < 0 || nc >= w) continue;
+          const nIdx = nr * w + nc;
+          const wt = (dr === 0 || dc === 0) ? 1.0 : 0.7071;
+          sR += hR[nIdx] * wt;
+          sG += hG[nIdx] * wt;
+          sB += hB[nIdx] * wt;
+          sW += wt;
+        }
+      }
+      if (sW > 0) {
+        nextR[i] = sR / sW;
+        nextG[i] = sG / sW;
+        nextB[i] = sB / sW;
+      } else {
+        nextR[i] = hR[idx];
+        nextG[i] = hG[idx];
+        nextB[i] = hB[idx];
+      }
+    }
+    for (let i = 0; i < haloIndices.length; i++) {
+      const idx = haloIndices[i];
+      hR[idx] = nextR[i];
+      hG[idx] = nextG[i];
+      hB[idx] = nextB[i];
+    }
+  }
+
+  // Step 2: Neutralize any uniform residual white/tan tint inside the unblended core WITHOUT blurring sharp edges
+  const workR = new Float32Array(origR);
+  const workG = new Float32Array(origG);
+  const workB = new Float32Array(origB);
+
+  if (coreIndices.length >= 8) {
+    const dRs = [], dGs = [], dBs = [];
+    for (let i = 0; i < coreIndices.length; i++) {
+      const idx = coreIndices[i];
+      const dr = origR[idx] - hR[idx];
+      const dg = origG[idx] - hG[idx];
+      const db = origB[idx] - hB[idx];
+      if (Math.abs(dr) < 48 && Math.abs(dg) < 48 && Math.abs(db) < 48) {
+        dRs.push(dr);
+        dGs.push(dg);
+        dBs.push(db);
+      }
+    }
+    if (dRs.length >= 6) {
+      dRs.sort((a, b) => a - b);
+      dGs.sort((a, b) => a - b);
+      dBs.sort((a, b) => a - b);
+      const mid = (dRs.length * 0.5) | 0;
+      const biasR = Math.abs(dRs[mid]) > 2.5 ? dRs[mid] : 0;
+      const biasG = Math.abs(dGs[mid]) > 2.5 ? dGs[mid] : 0;
+      const biasB = Math.abs(dBs[mid]) > 2.5 ? dBs[mid] : 0;
+
+      for (let i = 0; i < coreIndices.length; i++) {
+        const idx = coreIndices[i];
+        const corrR = Math.max(0, Math.min(255, origR[idx] - biasR));
+        const corrG = Math.max(0, Math.min(255, origG[idx] - biasG));
+        const corrB = Math.max(0, Math.min(255, origB[idx] - biasB));
+        workR[idx] = origR[idx] * (1 - strength) + corrR * strength;
+        workG[idx] = origG[idx] * (1 - strength) + corrG * strength;
+        workB[idx] = origB[idx] * (1 - strength) + corrB * strength;
       }
     }
   }
-  if (!maskedIndices.length) return;
 
-  // Step 1: Initialize masked contour pixels from nearest clean (non-masked) interior/exterior pixels
-  for (let i = 0; i < maskedIndices.length; i++) {
-    const idx = maskedIndices[i];
+  // Write bias-corrected core pixels into data
+  for (let i = 0; i < coreIndices.length; i++) {
+    const idx = coreIndices[i];
+    const r = (idx / w) | 0;
+    const c = idx - r * w;
+    const off = ((y0 + r) * imgW + (x0 + c)) * 4;
+    data[off] = Math.round(workR[idx]);
+    data[off + 1] = Math.round(workG[idx]);
+    data[off + 2] = Math.round(workB[idx]);
+  }
+
+  if (!ringIndices.length) return;
+
+  // Step 3: Solve harmonic fill ONLY across ringIndices, anchored to BOTH clean exterior AND sharp unblended core
+  const ringR = new Float32Array(workR);
+  const ringG = new Float32Array(workG);
+  const ringB = new Float32Array(workB);
+
+  for (let i = 0; i < ringIndices.length; i++) {
+    const idx = ringIndices[i];
     const r = (idx / w) | 0;
     const c = idx - r * w;
     const rMin = Math.max(0, r - searchRad);
@@ -227,28 +371,27 @@ function cleanupWatermarkEdgeOutline(imageData, ringData, position, strength = 1
         if (ringMask[nIdx] > 0) continue;
         const dc = nc - c;
         const wt = 1.0 / (dr * dr + dc * dc + 0.25);
-        sR += origR[nIdx] * wt;
-        sG += origG[nIdx] * wt;
-        sB += origB[nIdx] * wt;
+        sR += workR[nIdx] * wt;
+        sG += workG[nIdx] * wt;
+        sB += workB[nIdx] * wt;
         sW += wt;
       }
     }
     if (sW > 0) {
-      bufR[idx] = sR / sW;
-      bufG[idx] = sG / sW;
-      bufB[idx] = sB / sW;
+      ringR[idx] = sR / sW;
+      ringG[idx] = sG / sW;
+      ringB[idx] = sB / sW;
     }
   }
 
-  // Step 2: 24-iteration Dirichlet harmonic relaxation with fixed clean interior/exterior boundaries
-  const nextR = new Float32Array(maskedIndices.length);
-  const nextG = new Float32Array(maskedIndices.length);
-  const nextB = new Float32Array(maskedIndices.length);
-  const iterations = 24;
+  const rNextR = new Float32Array(ringIndices.length);
+  const rNextG = new Float32Array(ringIndices.length);
+  const rNextB = new Float32Array(ringIndices.length);
+  const ringIters = isVideo ? 16 : 24;
 
-  for (let iter = 0; iter < iterations; iter++) {
-    for (let i = 0; i < maskedIndices.length; i++) {
-      const idx = maskedIndices[i];
+  for (let iter = 0; iter < ringIters; iter++) {
+    for (let i = 0; i < ringIndices.length; i++) {
+      const idx = ringIndices[i];
       const r = (idx / w) | 0;
       const c = idx - r * w;
       let sR = 0, sG = 0, sB = 0, sW = 0;
@@ -261,31 +404,31 @@ function cleanupWatermarkEdgeOutline(imageData, ringData, position, strength = 1
           if (nc < 0 || nc >= w) continue;
           const nIdx = nr * w + nc;
           const wt = (dr === 0 || dc === 0) ? 1.0 : 0.7071;
-          sR += bufR[nIdx] * wt;
-          sG += bufG[nIdx] * wt;
-          sB += bufB[nIdx] * wt;
+          sR += ringR[nIdx] * wt;
+          sG += ringG[nIdx] * wt;
+          sB += ringB[nIdx] * wt;
           sW += wt;
         }
       }
       if (sW > 0) {
-        nextR[i] = sR / sW;
-        nextG[i] = sG / sW;
-        nextB[i] = sB / sW;
+        rNextR[i] = sR / sW;
+        rNextG[i] = sG / sW;
+        rNextB[i] = sB / sW;
       } else {
-        nextR[i] = bufR[idx];
-        nextG[i] = bufG[idx];
-        nextB[i] = bufB[idx];
+        rNextR[i] = ringR[idx];
+        rNextG[i] = ringG[idx];
+        rNextB[i] = ringB[idx];
       }
     }
-    for (let i = 0; i < maskedIndices.length; i++) {
-      const idx = maskedIndices[i];
-      bufR[idx] = nextR[i];
-      bufG[idx] = nextG[i];
-      bufB[idx] = nextB[i];
+    for (let i = 0; i < ringIndices.length; i++) {
+      const idx = ringIndices[i];
+      ringR[idx] = rNextR[i];
+      ringG[idx] = rNextG[i];
+      ringB[idx] = rNextB[i];
     }
   }
 
-  // Step 3: Compute local 3x3 high-pass detail on clean pixels to preserve fabric/skin/film grain
+  // Step 4: High-pass grain transfer from color-matching non-ring pixels onto contour/halo ring
   const detailR = new Float32Array(total);
   const detailG = new Float32Array(total);
   const detailB = new Float32Array(total);
@@ -298,29 +441,28 @@ function cleanupWatermarkEdgeOutline(imageData, ringData, position, strength = 1
         for (let dc = -1; dc <= 1; dc++) {
           const nIdx = (r + dr) * w + (c + dc);
           if (ringMask[nIdx] > 0) continue;
-          mR += origR[nIdx];
-          mG += origG[nIdx];
-          mB += origB[nIdx];
+          mR += workR[nIdx];
+          mG += workG[nIdx];
+          mB += workB[nIdx];
           cnt++;
         }
       }
       if (cnt >= 3) {
-        detailR[idx] = Math.max(-18, Math.min(18, origR[idx] - mR / cnt));
-        detailG[idx] = Math.max(-18, Math.min(18, origG[idx] - mG / cnt));
-        detailB[idx] = Math.max(-18, Math.min(18, origB[idx] - mB / cnt));
+        detailR[idx] = Math.max(-18, Math.min(18, workR[idx] - mR / cnt));
+        detailG[idx] = Math.max(-18, Math.min(18, workG[idx] - mG / cnt));
+        detailB[idx] = Math.max(-18, Math.min(18, workB[idx] - mB / cnt));
       }
     }
   }
 
-  // Step 4: Transfer closest color-matching clean grain onto harmonic fill and blend into ROI
-  const texRad = searchRad;
-  for (let i = 0; i < maskedIndices.length; i++) {
-    const idx = maskedIndices[i];
+  const texRad = searchRad + 2;
+  for (let i = 0; i < ringIndices.length; i++) {
+    const idx = ringIndices[i];
     const r = (idx / w) | 0;
     const c = idx - r * w;
-    const bR = bufR[idx];
-    const bG = bufG[idx];
-    const bB = bufB[idx];
+    const bR = ringR[idx];
+    const bG = ringG[idx];
+    const bB = ringB[idx];
 
     let bestCleanIdx = -1;
     let bestCost = Infinity;
@@ -335,7 +477,7 @@ function cleanupWatermarkEdgeOutline(imageData, ringData, position, strength = 1
         const nIdx = nr * w + nc;
         if (ringMask[nIdx] > 0) continue;
         const dc = nc - c;
-        const colorDiff = Math.abs(origR[nIdx] - bR) + Math.abs(origG[nIdx] - bG) + Math.abs(origB[nIdx] - bB);
+        const colorDiff = Math.abs(workR[nIdx] - bR) + Math.abs(workG[nIdx] - bG) + Math.abs(workB[nIdx] - bB);
         const cost = colorDiff + Math.sqrt(dr * dr + dc * dc) * 1.4;
         if (cost < bestCost) {
           bestCost = cost;
@@ -344,13 +486,13 @@ function cleanupWatermarkEdgeOutline(imageData, ringData, position, strength = 1
       }
     }
 
-    const dR = bestCleanIdx >= 0 ? detailR[bestCleanIdx] * 0.85 : 0;
-    const dG = bestCleanIdx >= 0 ? detailG[bestCleanIdx] * 0.85 : 0;
-    const dB = bestCleanIdx >= 0 ? detailB[bestCleanIdx] * 0.85 : 0;
+    const gR = bestCleanIdx >= 0 ? detailR[bestCleanIdx] * 0.85 : 0;
+    const gG = bestCleanIdx >= 0 ? detailG[bestCleanIdx] * 0.85 : 0;
+    const gB = bestCleanIdx >= 0 ? detailB[bestCleanIdx] * 0.85 : 0;
 
-    const targetR = Math.max(0, Math.min(255, bR + dR));
-    const targetG = Math.max(0, Math.min(255, bG + dG));
-    const targetB = Math.max(0, Math.min(255, bB + dB));
+    const targetR = Math.max(0, Math.min(255, bR + gR));
+    const targetG = Math.max(0, Math.min(255, bG + gG));
+    const targetB = Math.max(0, Math.min(255, bB + gB));
 
     const blend = Math.min(1, ringMask[idx] * strength);
     const inv = 1 - blend;
@@ -655,7 +797,7 @@ class VideoWatermarkEngine {
       const px = ctx.getImageData(roi.x, roi.y, roi.width, roi.height);
       removeWatermark(px, alpha, region);
       if (ringData && edgeStrength > 0) {
-        cleanupWatermarkEdgeOutline(px, ringData, region, edgeStrength);
+        cleanupWatermarkEdgeOutline(px, ringData, region, edgeStrength, true);
       }
 
       // Force GPU texture sync for WebCodecs by using ImageBitmap
@@ -979,9 +1121,14 @@ function solveOptimalGain(imageData, width, height, bgImg, box, fallbackGain = 0
 
   const template = getAlphaTemplateData(bgImg, size);
   const { alphas } = template;
+  let maxA = 0;
+  for (let i = 0; i < alphas.length; i++) {
+    if (alphas[i] > maxA) maxA = alphas[i];
+  }
+  if (maxA <= 0.01) return fallbackGain;
+
   const lumArr = new Float32Array(size * size);
-  let sumBg = 0;
-  let countBg = 0;
+  const bgSamples = [];
   let hasStar = 0;
 
   for (let r = 0; r < size; r++) {
@@ -991,35 +1138,37 @@ function solveOptimalGain(imageData, width, height, bgImg, box, fallbackGain = 0
       const imgIdx = (imgRow * width + (x + col)) * 4;
       const lum = 0.299 * imageData.data[imgIdx] + 0.587 * imageData.data[imgIdx + 1] + 0.114 * imageData.data[imgIdx + 2];
       lumArr[idx] = lum;
-      const a = alphas[idx];
-      if (a < 0.005) {
-        sumBg += lum;
-        countBg++;
-      } else if (a >= 0.25) {
+      const na = alphas[idx] / maxA;
+      if (na < 0.01) {
+        bgSamples.push(lum);
+      } else if (na >= 0.45) {
         hasStar++;
       }
     }
   }
 
-  if (countBg < 20 || hasStar < 10) return fallbackGain;
-  const bgMean = sumBg / countBg;
-  // On near-pure-white backgrounds, alpha unblending gain is unidentifiable
-  if (bgMean > 246) return fallbackGain;
+  if (bgSamples.length < 20 || hasStar < 10) return fallbackGain;
+  // Use median background luminance so a bright towel/object in one corner does not skew the estimate
+  bgSamples.sort((a, b) => a - b);
+  const bgMedian = bgSamples[(bgSamples.length * 0.5) | 0];
+  if (bgMedian > 246) return fallbackGain;
 
   const evalGain = (g) => {
-    let sumB = 0, sumA = 0, sumBA = 0, sumA2 = 0, n = 0;
+    let sumB = 0, sumA = 0, sumBA = 0, n = 0;
     let sumCore = 0, nCore = 0;
+    let clampPenalty = 0;
     for (let i = 0; i < lumArr.length; i++) {
       const rawA = alphas[i];
       if (rawA < 0.015) continue;
       const alpha = Math.min(0.985, rawA * g);
-      const bHat = Math.max(0, Math.min(255, (lumArr[i] - alpha * 255) / (1.0 - alpha)));
+      const rawHat = (lumArr[i] - alpha * 255) / (1.0 - alpha);
+      if (rawHat < -8 && bgMedian > 30) clampPenalty += (-rawHat - 8);
+      const bHat = Math.max(0, Math.min(255, rawHat));
       sumB += bHat;
       sumA += rawA;
       sumBA += bHat * rawA;
-      sumA2 += rawA * rawA;
       n++;
-      if (rawA >= 0.35) {
+      if (rawA / maxA >= 0.50) {
         sumCore += bHat;
         nCore++;
       }
@@ -1028,13 +1177,13 @@ function solveOptimalGain(imageData, width, height, bgImg, box, fallbackGain = 0
     const meanB = sumB / n;
     const meanA = sumA / n;
     const covBA = (sumBA / n) - (meanB * meanA);
-    const coreDiff = (sumCore / nCore) - bgMean;
-    return Math.abs(covBA) * 4.0 + Math.abs(coreDiff) * 0.6;
+    const coreDiff = (sumCore / nCore) - bgMedian;
+    return Math.abs(covBA) * 4.0 + Math.abs(coreDiff) * 0.65 + (clampPenalty / n) * 2.0;
   };
 
   let bestGain = fallbackGain;
   let bestErr = Infinity;
-  for (let g = 0.30; g <= 1.35; g += 0.05) {
+  for (let g = 0.30; g <= 1.85; g += 0.05) {
     const err = evalGain(g);
     if (err < bestErr) {
       bestErr = err;
@@ -1042,7 +1191,7 @@ function solveOptimalGain(imageData, width, height, bgImg, box, fallbackGain = 0
     }
   }
   const start = Math.max(0.25, bestGain - 0.06);
-  const end = Math.min(1.45, bestGain + 0.06);
+  const end = Math.min(1.90, bestGain + 0.06);
   for (let g = start; g <= end; g += 0.01) {
     const err = evalGain(g);
     if (err < bestErr) {
