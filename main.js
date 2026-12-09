@@ -113,70 +113,71 @@ function buildAlpha(bgSource, roi, wm, gain, subX = 0, subY = 0) {
   return buildAlphaMaps(bgSource, roi, wm, gain, subX, subY).alphaMap;
 }
 
-// Precompute thin contour ring mask around the watermark boundary where compression/subpixel halos appear
+// Precompute asymmetric contour ring mask (wider outward for compression halos/drop-shadows, tight inward to keep interior texture)
 function buildEdgeRingMask(rawAlphaMap, width, height, wmSize) {
   const total = width * height;
   let maxRaw = 0;
   for (let i = 0; i < total; i++) {
     if (rawAlphaMap[i] > maxRaw) maxRaw = rawAlphaMap[i];
   }
-  if (maxRaw <= 0.01) return { ringMask: new Float32Array(total), searchRad: 4 };
+  if (maxRaw <= 0.01) return { ringMask: new Float32Array(total), searchRad: 5 };
 
+  const normArr = new Float32Array(total);
   const seed = new Uint8Array(total);
+  for (let i = 0; i < total; i++) {
+    normArr[i] = rawAlphaMap[i] / maxRaw;
+  }
+
   for (let r = 0; r < height; r++) {
     for (let c = 0; c < width; c++) {
       const idx = r * width + c;
-      const normA = rawAlphaMap[idx] / maxRaw;
-      if (normA >= 0.03 && normA <= 0.85) {
+      const normA = normArr[idx];
+      if (normA >= 0.02 && normA <= 0.88) {
         seed[idx] = 1;
         continue;
       }
       if (r > 0 && r < height - 1 && c > 0 && c < width - 1) {
-        const maxN = Math.max(
-          rawAlphaMap[idx - 1],
-          rawAlphaMap[idx + 1],
-          rawAlphaMap[idx - width],
-          rawAlphaMap[idx + width]
-        ) / maxRaw;
-        const minN = Math.min(
-          rawAlphaMap[idx - 1],
-          rawAlphaMap[idx + 1],
-          rawAlphaMap[idx - width],
-          rawAlphaMap[idx + width]
-        ) / maxRaw;
-        if (maxN - minN >= 0.12) {
+        const maxN = Math.max(normArr[idx - 1], normArr[idx + 1], normArr[idx - width], normArr[idx + width]);
+        const minN = Math.min(normArr[idx - 1], normArr[idx + 1], normArr[idx - width], normArr[idx + width]);
+        if (maxN - minN >= 0.10) {
           seed[idx] = 1;
         }
       }
     }
   }
 
-  const ringRad = Math.max(2, Math.min(4, Math.round((wmSize || 96) / 40)));
+  const outwardRad = Math.max(4, Math.min(6, Math.round((wmSize || 96) / 22)));
+  const inwardRad = Math.max(2, Math.min(3, Math.round((wmSize || 96) / 40)));
+  const outSq = outwardRad * outwardRad;
+  const outCoreSq = (outwardRad - 1) * (outwardRad - 1);
+  const inSq = inwardRad * inwardRad;
   const ringMask = new Float32Array(total);
-  const radSq = ringRad * ringRad;
 
   for (let r = 0; r < height; r++) {
     for (let c = 0; c < width; c++) {
       if (!seed[r * width + c]) continue;
-      const rMin = Math.max(0, r - ringRad);
-      const rMax = Math.min(height - 1, r + ringRad);
-      const cMin = Math.max(0, c - ringRad);
-      const cMax = Math.min(width - 1, c + ringRad);
+      const rMin = Math.max(0, r - outwardRad);
+      const rMax = Math.min(height - 1, r + outwardRad);
+      const cMin = Math.max(0, c - outwardRad);
+      const cMax = Math.min(width - 1, c + outwardRad);
       for (let nr = rMin; nr <= rMax; nr++) {
         const dr = nr - r;
         for (let nc = cMin; nc <= cMax; nc++) {
           const dc = nc - c;
           const d2 = dr * dr + dc * dc;
-          if (d2 > radSq) continue;
-          const w = d2 <= 6.25 ? 1.0 : 0.75;
+          if (d2 > outSq) continue;
           const nIdx = nr * width + nc;
+          const nNorm = normArr[nIdx];
+          // Limit inward expansion into solid core so interior texture stays sharp
+          if (nNorm > 0.88 && d2 > inSq) continue;
+          const w = (nNorm > 0.88 || d2 <= outCoreSq) ? 1.0 : 0.78;
           if (w > ringMask[nIdx]) ringMask[nIdx] = w;
         }
       }
     }
   }
 
-  return { ringMask, searchRad: ringRad + 3 };
+  return { ringMask, searchRad: outwardRad + 3 };
 }
 
 function cleanupWatermarkEdgeOutline(imageData, ringData, position, strength = 1.0) {
@@ -187,7 +188,6 @@ function cleanupWatermarkEdgeOutline(imageData, ringData, position, strength = 1
   const data = imageData.data;
   const total = w * h;
 
-  // Collect masked contour pixel indices & copy ROI into float buffers for harmonic diffusion
   const maskedIndices = [];
   const origR = new Float32Array(total);
   const origG = new Float32Array(total);
@@ -240,11 +240,11 @@ function cleanupWatermarkEdgeOutline(imageData, ringData, position, strength = 1
     }
   }
 
-  // Step 2: Harmonic (Laplacian) relaxation with fixed clean interior/exterior boundary conditions
+  // Step 2: 24-iteration Dirichlet harmonic relaxation with fixed clean interior/exterior boundaries
   const nextR = new Float32Array(maskedIndices.length);
   const nextG = new Float32Array(maskedIndices.length);
   const nextB = new Float32Array(maskedIndices.length);
-  const iterations = 16;
+  const iterations = 24;
 
   for (let iter = 0; iter < iterations; iter++) {
     for (let i = 0; i < maskedIndices.length; i++) {
@@ -285,17 +285,79 @@ function cleanupWatermarkEdgeOutline(imageData, ringData, position, strength = 1
     }
   }
 
-  // Step 3: Blend harmonic solution into ROI by mask weight * user strength
+  // Step 3: Compute local 3x3 high-pass detail on clean pixels to preserve fabric/skin/film grain
+  const detailR = new Float32Array(total);
+  const detailG = new Float32Array(total);
+  const detailB = new Float32Array(total);
+  for (let r = 1; r < h - 1; r++) {
+    for (let c = 1; c < w - 1; c++) {
+      const idx = r * w + c;
+      if (ringMask[idx] > 0) continue;
+      let mR = 0, mG = 0, mB = 0, cnt = 0;
+      for (let dr = -1; dr <= 1; dr++) {
+        for (let dc = -1; dc <= 1; dc++) {
+          const nIdx = (r + dr) * w + (c + dc);
+          if (ringMask[nIdx] > 0) continue;
+          mR += origR[nIdx];
+          mG += origG[nIdx];
+          mB += origB[nIdx];
+          cnt++;
+        }
+      }
+      if (cnt >= 3) {
+        detailR[idx] = Math.max(-18, Math.min(18, origR[idx] - mR / cnt));
+        detailG[idx] = Math.max(-18, Math.min(18, origG[idx] - mG / cnt));
+        detailB[idx] = Math.max(-18, Math.min(18, origB[idx] - mB / cnt));
+      }
+    }
+  }
+
+  // Step 4: Transfer closest color-matching clean grain onto harmonic fill and blend into ROI
+  const texRad = searchRad;
   for (let i = 0; i < maskedIndices.length; i++) {
     const idx = maskedIndices[i];
     const r = (idx / w) | 0;
     const c = idx - r * w;
+    const bR = bufR[idx];
+    const bG = bufG[idx];
+    const bB = bufB[idx];
+
+    let bestCleanIdx = -1;
+    let bestCost = Infinity;
+    const rMin = Math.max(1, r - texRad);
+    const rMax = Math.min(h - 2, r + texRad);
+    const cMin = Math.max(1, c - texRad);
+    const cMax = Math.min(w - 2, c + texRad);
+
+    for (let nr = rMin; nr <= rMax; nr++) {
+      const dr = nr - r;
+      for (let nc = cMin; nc <= cMax; nc++) {
+        const nIdx = nr * w + nc;
+        if (ringMask[nIdx] > 0) continue;
+        const dc = nc - c;
+        const colorDiff = Math.abs(origR[nIdx] - bR) + Math.abs(origG[nIdx] - bG) + Math.abs(origB[nIdx] - bB);
+        const cost = colorDiff + Math.sqrt(dr * dr + dc * dc) * 1.4;
+        if (cost < bestCost) {
+          bestCost = cost;
+          bestCleanIdx = nIdx;
+        }
+      }
+    }
+
+    const dR = bestCleanIdx >= 0 ? detailR[bestCleanIdx] * 0.85 : 0;
+    const dG = bestCleanIdx >= 0 ? detailG[bestCleanIdx] * 0.85 : 0;
+    const dB = bestCleanIdx >= 0 ? detailB[bestCleanIdx] * 0.85 : 0;
+
+    const targetR = Math.max(0, Math.min(255, bR + dR));
+    const targetG = Math.max(0, Math.min(255, bG + dG));
+    const targetB = Math.max(0, Math.min(255, bB + dB));
+
     const blend = Math.min(1, ringMask[idx] * strength);
     const inv = 1 - blend;
     const off = ((y0 + r) * imgW + (x0 + c)) * 4;
-    data[off] = Math.round(origR[idx] * inv + bufR[idx] * blend);
-    data[off + 1] = Math.round(origG[idx] * inv + bufG[idx] * blend);
-    data[off + 2] = Math.round(origB[idx] * inv + bufB[idx] * blend);
+    data[off] = Math.round(origR[idx] * inv + targetR * blend);
+    data[off + 1] = Math.round(origG[idx] * inv + targetG * blend);
+    data[off + 2] = Math.round(origB[idx] * inv + targetB * blend);
   }
 }
 
@@ -991,6 +1053,111 @@ function solveOptimalGain(imageData, width, height, bgImg, box, fallbackGain = 0
   return Math.round(bestGain * 100) / 100;
 }
 
+function sampleTemplateBilinear(alphas, size, r, c) {
+  const r0 = Math.floor(r);
+  const c0 = Math.floor(c);
+  const dr = r - r0;
+  const dc = c - c0;
+  const get = (rr, cc) => (rr >= 0 && rr < size && cc >= 0 && cc < size) ? alphas[rr * size + cc] : 0;
+  const a00 = get(r0, c0);
+  const a01 = get(r0, c0 + 1);
+  const a10 = get(r0 + 1, c0);
+  const a11 = get(r0 + 1, c0 + 1);
+  return (a00 * (1 - dc) + a01 * dc) * (1 - dr) + (a10 * (1 - dc) + a11 * dc) * dr;
+}
+
+function evalUnblendContourError(imageData, width, height, bgImg, x, y, size, gain, subX = 0, subY = 0) {
+  if (x < 2 || y < 2 || x + size + 2 > width || y + size + 2 > height || size < 16) return Infinity;
+  const { alphas } = getAlphaTemplateData(bgImg, size);
+  let maxA = 0;
+  for (let i = 0; i < alphas.length; i++) {
+    if (alphas[i] > maxA) maxA = alphas[i];
+  }
+  if (maxA <= 0.01) return Infinity;
+
+  const pad = 2;
+  const pw = size + pad * 2;
+  const unblended = new Float32Array(pw * pw);
+  const alphaPatch = new Float32Array(pw * pw);
+
+  for (let pr = 0; pr < pw; pr++) {
+    const imgRow = y - pad + pr;
+    const tr = pr - pad - subY;
+    for (let pc = 0; pc < pw; pc++) {
+      const imgCol = x - pad + pc;
+      const tc = pc - pad - subX;
+      const rawA = (tr >= -0.5 && tr < size - 0.5 && tc >= -0.5 && tc < size - 0.5)
+        ? sampleTemplateBilinear(alphas, size, tr, tc)
+        : 0;
+      const pIdx = pr * pw + pc;
+      alphaPatch[pIdx] = rawA;
+      const imgIdx = (imgRow * width + imgCol) * 4;
+      const lum = 0.299 * imageData.data[imgIdx] + 0.587 * imageData.data[imgIdx + 1] + 0.114 * imageData.data[imgIdx + 2];
+      const a = Math.min(0.985, rawA * gain);
+      unblended[pIdx] = a >= 0.002 ? Math.max(0, Math.min(255, (lum - a * 255) / (1.0 - a))) : lum;
+    }
+  }
+
+  let errSum = 0;
+  let count = 0;
+  const lowThresh = maxA * 0.05;
+  const highThresh = maxA * 0.85;
+  for (let pr = 1; pr < pw - 1; pr++) {
+    for (let pc = 1; pc < pw - 1; pc++) {
+      const idx = pr * pw + pc;
+      const a = alphaPatch[idx];
+      if (a >= lowThresh && a <= highThresh) {
+        const lap = unblended[idx] - 0.25 * (unblended[idx - 1] + unblended[idx + 1] + unblended[idx - pw] + unblended[idx + pw]);
+        errSum += lap * lap;
+        count++;
+      }
+    }
+  }
+  return count > 0 ? errSum / count : Infinity;
+}
+
+function refineAlignmentByUnblend(imageData, width, height, bgImg, initX, initY, initSize, baseGain) {
+  let bestX = initX;
+  let bestY = initY;
+  let bestSize = initSize;
+  let bestErr = evalUnblendContourError(imageData, width, height, bgImg, bestX, bestY, bestSize, baseGain, 0, 0);
+
+  // Integer 1px & 1px-size search around initial candidate
+  for (let ds = -2; ds <= 2; ds++) {
+    const s = Math.max(16, Math.min(Math.min(width, height) - 8, initSize + ds));
+    for (let dy = -3; dy <= 3; dy++) {
+      for (let dx = -3; dx <= 3; dx++) {
+        const tx = Math.max(2, Math.min(width - s - 2, initX + dx));
+        const ty = Math.max(2, Math.min(height - s - 2, initY + dy));
+        const err = evalUnblendContourError(imageData, width, height, bgImg, tx, ty, s, baseGain, 0, 0);
+        if (err < bestErr) {
+          bestErr = err;
+          bestX = tx;
+          bestY = ty;
+          bestSize = s;
+        }
+      }
+    }
+  }
+
+  // Sub-pixel 0.25px refinement
+  let bestSubX = 0;
+  let bestSubY = 0;
+  const subSteps = [-0.5, -0.25, 0, 0.25, 0.5];
+  for (const sy of subSteps) {
+    for (const sx of subSteps) {
+      const err = evalUnblendContourError(imageData, width, height, bgImg, bestX, bestY, bestSize, baseGain, sx, sy);
+      if (err < bestErr) {
+        bestErr = err;
+        bestSubX = sx;
+        bestSubY = sy;
+      }
+    }
+  }
+
+  return { x: bestX, y: bestY, size: bestSize, subX: bestSubX, subY: bestSubY };
+}
+
 function detectWatermarkCandidate(imageData, width, height, bgImg) {
   const minDim = Math.min(width, height);
   const baseRatio = minDim / 1536;
@@ -1087,7 +1254,39 @@ function detectWatermarkCandidate(imageData, width, height, bgImg) {
     }
   }
 
-  // Refinement: Coarse (±16px, step 4) followed by 1px precision pass (±4px, step 1)
+  // If prior layouts had a weak score (e.g. cropped/portrait photo), scan the bottom-right quadrant broadly
+  if (!bestMatch || bestMatch.score < 0.45) {
+    const scanSizes = [...new Set([
+      Math.max(24, Math.round(96 * baseRatio)),
+      Math.max(24, Math.round(minDim / 15)),
+      64, 72, 84, 96
+    ])].filter(s => s >= 16 && s < minDim - 8);
+    const maxSpanX = Math.min(width - 16, Math.round(minDim * 0.34));
+    const maxSpanY = Math.min(height - 16, Math.round(minDim * 0.34));
+    for (const s of scanSizes) {
+      const stepScan = Math.max(8, Math.round(s / 8));
+      for (let my = 8; my <= maxSpanY; my += stepScan) {
+        const ty = Math.max(0, height - my - s);
+        for (let mx = 8; mx <= maxSpanX; mx += stepScan) {
+          const tx = Math.max(0, width - mx - s);
+          const { score } = evaluateCandidateMatch(imageData, width, height, bgImg, { x: tx, y: ty, size: s });
+          if (score > bestScore) {
+            bestScore = score;
+            bestMatch = {
+              layout: layoutFamilies[0],
+              size: s,
+              scale: s / base.size,
+              x: tx,
+              y: ty,
+              score
+            };
+          }
+        }
+      }
+    }
+  }
+
+  // Refinement: Coarse (±24px, step 4) followed by 1px precision pass & unblend contour minimization
   if (bestMatch && bestMatch.score > 0.05) {
     let refinedX = bestMatch.x;
     let refinedY = bestMatch.y;
@@ -1103,9 +1302,10 @@ function detectWatermarkCandidate(imageData, width, height, bgImg) {
     ];
     const uniqueSizes = [...new Set(fineSizes)];
 
+    const coarseRange = bestMatch.score < 0.55 ? 24 : 16;
     for (const testSize of uniqueSizes) {
-      for (let dy = -16; dy <= 16; dy += 4) {
-        for (let dx = -16; dx <= 16; dx += 4) {
+      for (let dy = -coarseRange; dy <= coarseRange; dy += 4) {
+        for (let dx = -coarseRange; dx <= coarseRange; dx += 4) {
           const testX = Math.max(0, Math.min(width - testSize, bestMatch.x + dx));
           const testY = Math.max(0, Math.min(height - testSize, bestMatch.y + dy));
           const { score } = evaluateCandidateMatch(imageData, width, height, bgImg, { x: testX, y: testY, size: testSize });
@@ -1145,10 +1345,23 @@ function detectWatermarkCandidate(imageData, width, height, bgImg) {
       }
     }
 
-    const calculatedScale = Math.round((refinedSize / base.size) * 100) / 100;
-    const optimalGain = refinedScore >= 0.10
+    let optimalGain = refinedScore >= 0.10
       ? solveOptimalGain(imageData, width, height, bgImg, { x: refinedX, y: refinedY, size: refinedSize }, bestMatch.layout.gain || 0.6)
       : (bestMatch.layout.gain || 0.6);
+
+    let subX = 0;
+    let subY = 0;
+    if (refinedScore >= 0.10) {
+      const unblendAligned = refineAlignmentByUnblend(imageData, width, height, bgImg, refinedX, refinedY, refinedSize, optimalGain);
+      refinedX = unblendAligned.x;
+      refinedY = unblendAligned.y;
+      refinedSize = unblendAligned.size;
+      subX = unblendAligned.subX;
+      subY = unblendAligned.subY;
+      optimalGain = solveOptimalGain(imageData, width, height, bgImg, { x: refinedX, y: refinedY, size: refinedSize }, optimalGain);
+    }
+
+    const calculatedScale = Math.round((refinedSize / base.size) * 100) / 100;
 
     return {
       matchFound: refinedScore >= 0.10,
@@ -1159,6 +1372,8 @@ function detectWatermarkCandidate(imageData, width, height, bgImg) {
       offsetY: refinedY - base.y,
       sizeScale: Math.max(0.5, Math.min(2.5, calculatedScale)),
       gain: optimalGain,
+      subX,
+      subY,
     };
   }
 
@@ -1172,6 +1387,8 @@ function detectWatermarkCandidate(imageData, width, height, bgImg) {
     offsetY: fallbackOffset,
     sizeScale: 1.0,
     gain: 0.6,
+    subX: 0,
+    subY: 0,
   };
 }
 
@@ -1317,10 +1534,23 @@ function detectVideoWatermarkCandidate(imageData, width, height, bgImg) {
       }
     }
 
-    const calculatedScale = Math.round((refinedSize / veoBase.size) * 100) / 100;
-    const optimalGain = refinedScore >= 0.08
+    let optimalGain = refinedScore >= 0.08
       ? solveOptimalGain(imageData, width, height, bgImg, { x: refinedX, y: refinedY, size: refinedSize }, bestMatch.layout.gain || 0.6)
       : (bestMatch.layout.gain || 0.6);
+
+    let subX = 0;
+    let subY = 0;
+    if (refinedScore >= 0.08) {
+      const unblendAligned = refineAlignmentByUnblend(imageData, width, height, bgImg, refinedX, refinedY, refinedSize, optimalGain);
+      refinedX = unblendAligned.x;
+      refinedY = unblendAligned.y;
+      refinedSize = unblendAligned.size;
+      subX = unblendAligned.subX;
+      subY = unblendAligned.subY;
+      optimalGain = solveOptimalGain(imageData, width, height, bgImg, { x: refinedX, y: refinedY, size: refinedSize }, optimalGain);
+    }
+
+    const calculatedScale = Math.round((refinedSize / veoBase.size) * 100) / 100;
 
     return {
       matchFound: refinedScore >= 0.08,
@@ -1331,6 +1561,8 @@ function detectVideoWatermarkCandidate(imageData, width, height, bgImg) {
       offsetY: refinedY - baseY,
       sizeScale: Math.max(0.5, Math.min(2.5, calculatedScale)),
       gain: optimalGain,
+      subX,
+      subY,
     };
   }
 
@@ -1344,6 +1576,8 @@ function detectVideoWatermarkCandidate(imageData, width, height, bgImg) {
     offsetY: fallbackOffset,
     sizeScale: 1.0,
     gain: 0.6,
+    subX: 0,
+    subY: 0,
   };
 }
 
@@ -2122,6 +2356,8 @@ function initImageRemover() {
       offsetX: detected.offsetX,
       offsetY: detected.offsetY,
       sizeScale: detected.sizeScale,
+      subX: detected.subX || 0,
+      subY: detected.subY || 0,
       edgeClean: item.settings.edgeClean ?? 100
     };
     if (item.status === 'done') item.status = 'ready';
@@ -2160,6 +2396,8 @@ function initImageRemover() {
         offsetX: item.detected.offsetX,
         offsetY: item.detected.offsetY,
         sizeScale: item.detected.sizeScale,
+        subX: item.detected.subX || 0,
+        subY: item.detected.subY || 0,
         edgeClean: 100
       };
     } else {
@@ -2271,6 +2509,8 @@ function initImageRemover() {
             offsetX: detected.offsetX,
             offsetY: detected.offsetY,
             sizeScale: detected.sizeScale,
+            subX: detected.subX || 0,
+            subY: detected.subY || 0,
             edgeClean: 100
           };
 
@@ -2812,6 +3052,8 @@ function initVideoRemover() {
       offsetX: detected.offsetX,
       offsetY: detected.offsetY,
       sizeScale: detected.sizeScale,
+      subX: detected.subX || 0,
+      subY: detected.subY || 0,
       edgeClean: item.settings.edgeClean ?? 100
     };
     if (item.status === 'done') item.status = 'ready';
@@ -2850,6 +3092,8 @@ function initVideoRemover() {
         offsetX: item.detected.offsetX,
         offsetY: item.detected.offsetY,
         sizeScale: item.detected.sizeScale,
+        subX: item.detected.subX || 0,
+        subY: item.detected.subY || 0,
         edgeClean: 100
       };
     } else {
@@ -3079,6 +3323,8 @@ function initVideoRemover() {
               offsetX: detected.offsetX,
               offsetY: detected.offsetY,
               sizeScale: detected.sizeScale,
+              subX: detected.subX || 0,
+              subY: detected.subY || 0,
               edgeClean: 100
             },
             status: 'ready',
