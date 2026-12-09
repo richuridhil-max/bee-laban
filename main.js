@@ -76,9 +76,10 @@ function pickTemplateImage(bgSource, size) {
   return bgSource;
 }
 
-function buildAlpha(bgSource, roi, wm, gain) {
+function buildAlphaMaps(bgSource, roi, wm, gain, subX = 0, subY = 0) {
   const count = roi.width * roi.height;
   const alphaMap = new Float32Array(count);
+  const rawAlphaMap = new Float32Array(count);
   const offX = wm.x - roi.x;
   const offY = wm.y - roi.y;
   const bgImg = pickTemplateImage(bgSource, wm.size);
@@ -88,7 +89,8 @@ function buildAlpha(bgSource, roi, wm, gain) {
   const cx = c.getContext('2d', { willReadFrequently: true });
   cx.imageSmoothingEnabled = true;
   cx.imageSmoothingQuality = 'high';
-  cx.drawImage(bgImg, 0, 0, wm.size, wm.size);
+  cx.clearRect(0, 0, wm.size, wm.size);
+  cx.drawImage(bgImg, subX || 0, subY || 0, wm.size, wm.size);
   const data = cx.getImageData(0, 0, wm.size, wm.size).data;
 
   for (let row = 0; row < wm.size; row++) {
@@ -96,20 +98,218 @@ function buildAlpha(bgSource, roi, wm, gain) {
       const ri = (offY + row) * roi.width + (offX + col);
       if (ri < 0 || ri >= count) continue;
       const o = (row * wm.size + col) * 4;
-      const a = (Math.max(data[o], data[o + 1], data[o + 2]) / 255) * gain;
+      const maxChan = Math.max(data[o], data[o + 1], data[o + 2]);
+      // bg_48/bg_96 have ~2/255 background noise outside the star; zero it out cleanly
+      const rawA = maxChan <= 6 ? 0 : (maxChan - 2) / 255;
+      rawAlphaMap[ri] = rawA;
+      const a = rawA * gain;
       alphaMap[ri] = a > 0 ? Math.min(a, 0.99) : 0;
     }
   }
-  return alphaMap;
+  return { alphaMap, rawAlphaMap };
+}
+
+function buildAlpha(bgSource, roi, wm, gain, subX = 0, subY = 0) {
+  return buildAlphaMaps(bgSource, roi, wm, gain, subX, subY).alphaMap;
+}
+
+// Precompute thin contour ring mask around the watermark boundary where compression/subpixel halos appear
+function buildEdgeRingMask(rawAlphaMap, width, height, wmSize) {
+  const total = width * height;
+  let maxRaw = 0;
+  for (let i = 0; i < total; i++) {
+    if (rawAlphaMap[i] > maxRaw) maxRaw = rawAlphaMap[i];
+  }
+  if (maxRaw <= 0.01) return { ringMask: new Float32Array(total), searchRad: 4 };
+
+  const seed = new Uint8Array(total);
+  for (let r = 0; r < height; r++) {
+    for (let c = 0; c < width; c++) {
+      const idx = r * width + c;
+      const normA = rawAlphaMap[idx] / maxRaw;
+      if (normA >= 0.03 && normA <= 0.85) {
+        seed[idx] = 1;
+        continue;
+      }
+      if (r > 0 && r < height - 1 && c > 0 && c < width - 1) {
+        const maxN = Math.max(
+          rawAlphaMap[idx - 1],
+          rawAlphaMap[idx + 1],
+          rawAlphaMap[idx - width],
+          rawAlphaMap[idx + width]
+        ) / maxRaw;
+        const minN = Math.min(
+          rawAlphaMap[idx - 1],
+          rawAlphaMap[idx + 1],
+          rawAlphaMap[idx - width],
+          rawAlphaMap[idx + width]
+        ) / maxRaw;
+        if (maxN - minN >= 0.12) {
+          seed[idx] = 1;
+        }
+      }
+    }
+  }
+
+  const ringRad = Math.max(2, Math.min(4, Math.round((wmSize || 96) / 40)));
+  const ringMask = new Float32Array(total);
+  const radSq = ringRad * ringRad;
+
+  for (let r = 0; r < height; r++) {
+    for (let c = 0; c < width; c++) {
+      if (!seed[r * width + c]) continue;
+      const rMin = Math.max(0, r - ringRad);
+      const rMax = Math.min(height - 1, r + ringRad);
+      const cMin = Math.max(0, c - ringRad);
+      const cMax = Math.min(width - 1, c + ringRad);
+      for (let nr = rMin; nr <= rMax; nr++) {
+        const dr = nr - r;
+        for (let nc = cMin; nc <= cMax; nc++) {
+          const dc = nc - c;
+          const d2 = dr * dr + dc * dc;
+          if (d2 > radSq) continue;
+          const w = d2 <= 6.25 ? 1.0 : 0.75;
+          const nIdx = nr * width + nc;
+          if (w > ringMask[nIdx]) ringMask[nIdx] = w;
+        }
+      }
+    }
+  }
+
+  return { ringMask, searchRad: ringRad + 3 };
+}
+
+function cleanupWatermarkEdgeOutline(imageData, ringData, position, strength = 1.0) {
+  if (!(strength > 0) || !ringData) return;
+  const { ringMask, searchRad } = ringData;
+  const { x: x0, y: y0, width: w, height: h } = position;
+  const imgW = imageData.width;
+  const data = imageData.data;
+  const total = w * h;
+
+  // Collect masked contour pixel indices & copy ROI into float buffers for harmonic diffusion
+  const maskedIndices = [];
+  const origR = new Float32Array(total);
+  const origG = new Float32Array(total);
+  const origB = new Float32Array(total);
+  const bufR = new Float32Array(total);
+  const bufG = new Float32Array(total);
+  const bufB = new Float32Array(total);
+
+  for (let r = 0; r < h; r++) {
+    for (let c = 0; c < w; c++) {
+      const idx = r * w + c;
+      const off = ((y0 + r) * imgW + (x0 + c)) * 4;
+      origR[idx] = bufR[idx] = data[off];
+      origG[idx] = bufG[idx] = data[off + 1];
+      origB[idx] = bufB[idx] = data[off + 2];
+      if (ringMask[idx] > 0) {
+        maskedIndices.push(idx);
+      }
+    }
+  }
+  if (!maskedIndices.length) return;
+
+  // Step 1: Initialize masked contour pixels from nearest clean (non-masked) interior/exterior pixels
+  for (let i = 0; i < maskedIndices.length; i++) {
+    const idx = maskedIndices[i];
+    const r = (idx / w) | 0;
+    const c = idx - r * w;
+    const rMin = Math.max(0, r - searchRad);
+    const rMax = Math.min(h - 1, r + searchRad);
+    const cMin = Math.max(0, c - searchRad);
+    const cMax = Math.min(w - 1, c + searchRad);
+    let sR = 0, sG = 0, sB = 0, sW = 0;
+    for (let nr = rMin; nr <= rMax; nr++) {
+      const dr = nr - r;
+      for (let nc = cMin; nc <= cMax; nc++) {
+        const nIdx = nr * w + nc;
+        if (ringMask[nIdx] > 0) continue;
+        const dc = nc - c;
+        const wt = 1.0 / (dr * dr + dc * dc + 0.25);
+        sR += origR[nIdx] * wt;
+        sG += origG[nIdx] * wt;
+        sB += origB[nIdx] * wt;
+        sW += wt;
+      }
+    }
+    if (sW > 0) {
+      bufR[idx] = sR / sW;
+      bufG[idx] = sG / sW;
+      bufB[idx] = sB / sW;
+    }
+  }
+
+  // Step 2: Harmonic (Laplacian) relaxation with fixed clean interior/exterior boundary conditions
+  const nextR = new Float32Array(maskedIndices.length);
+  const nextG = new Float32Array(maskedIndices.length);
+  const nextB = new Float32Array(maskedIndices.length);
+  const iterations = 16;
+
+  for (let iter = 0; iter < iterations; iter++) {
+    for (let i = 0; i < maskedIndices.length; i++) {
+      const idx = maskedIndices[i];
+      const r = (idx / w) | 0;
+      const c = idx - r * w;
+      let sR = 0, sG = 0, sB = 0, sW = 0;
+      for (let dr = -1; dr <= 1; dr++) {
+        const nr = r + dr;
+        if (nr < 0 || nr >= h) continue;
+        for (let dc = -1; dc <= 1; dc++) {
+          if (dr === 0 && dc === 0) continue;
+          const nc = c + dc;
+          if (nc < 0 || nc >= w) continue;
+          const nIdx = nr * w + nc;
+          const wt = (dr === 0 || dc === 0) ? 1.0 : 0.7071;
+          sR += bufR[nIdx] * wt;
+          sG += bufG[nIdx] * wt;
+          sB += bufB[nIdx] * wt;
+          sW += wt;
+        }
+      }
+      if (sW > 0) {
+        nextR[i] = sR / sW;
+        nextG[i] = sG / sW;
+        nextB[i] = sB / sW;
+      } else {
+        nextR[i] = bufR[idx];
+        nextG[i] = bufG[idx];
+        nextB[i] = bufB[idx];
+      }
+    }
+    for (let i = 0; i < maskedIndices.length; i++) {
+      const idx = maskedIndices[i];
+      bufR[idx] = nextR[i];
+      bufG[idx] = nextG[i];
+      bufB[idx] = nextB[i];
+    }
+  }
+
+  // Step 3: Blend harmonic solution into ROI by mask weight * user strength
+  for (let i = 0; i < maskedIndices.length; i++) {
+    const idx = maskedIndices[i];
+    const r = (idx / w) | 0;
+    const c = idx - r * w;
+    const blend = Math.min(1, ringMask[idx] * strength);
+    const inv = 1 - blend;
+    const off = ((y0 + r) * imgW + (x0 + c)) * 4;
+    data[off] = Math.round(origR[idx] * inv + bufR[idx] * blend);
+    data[off + 1] = Math.round(origG[idx] * inv + bufG[idx] * blend);
+    data[off + 2] = Math.round(origB[idx] * inv + bufB[idx] * blend);
+  }
 }
 
 function cleanFrame(bgSource, imageData, width, height, base, opts = {}) {
   const wm = resolveBox(base, width, height, opts);
   const roi = getRoi(width, height, wm);
-  const alpha = buildAlpha(bgSource, roi, wm, opts.gain ?? 1);
-  removeWatermark(imageData, alpha, {
-    x: roi.x, y: roi.y, width: roi.width, height: roi.height,
-  });
+  const { alphaMap, rawAlphaMap } = buildAlphaMaps(bgSource, roi, wm, opts.gain ?? 1, opts.subX || 0, opts.subY || 0);
+  const region = { x: roi.x, y: roi.y, width: roi.width, height: roi.height };
+  removeWatermark(imageData, alphaMap, region);
+  const edgeStrength = Number.isFinite(opts.edgeClean) ? Math.max(0, Math.min(1, opts.edgeClean / 100)) : 1.0;
+  if (edgeStrength > 0) {
+    const ringData = buildEdgeRingMask(rawAlphaMap, roi.width, roi.height, wm.size);
+    cleanupWatermarkEdgeOutline(imageData, ringData, region, edgeStrength);
+  }
   return { wm, roi };
 }
 
@@ -333,7 +533,9 @@ class VideoWatermarkEngine {
     const base = opts.mode === 'gemini' ? getWatermarkInfo(width, height) : this.getVeoWatermark(width, height);
     const wm = resolveBox(base, width, height, opts);
     const roi = getRoi(width, height, wm);
-    const alpha = buildAlpha(this.engine, roi, wm, gain);
+    const { alphaMap: alpha, rawAlphaMap } = buildAlphaMaps(this.engine, roi, wm, gain, opts.subX || 0, opts.subY || 0);
+    const edgeStrength = Number.isFinite(opts.edgeClean) ? Math.max(0, Math.min(1, opts.edgeClean / 100)) : 1.0;
+    const ringData = edgeStrength > 0 ? buildEdgeRingMask(rawAlphaMap, roi.width, roi.height, wm.size) : null;
     const region = { x: 0, y: 0, width: roi.width, height: roi.height };
 
     const canvas = Object.assign(document.createElement('canvas'), { width, height });
@@ -390,6 +592,9 @@ class VideoWatermarkEngine {
 
       const px = ctx.getImageData(roi.x, roi.y, roi.width, roi.height);
       removeWatermark(px, alpha, region);
+      if (ringData && edgeStrength > 0) {
+        cleanupWatermarkEdgeOutline(px, ringData, region, edgeStrength);
+      }
 
       // Force GPU texture sync for WebCodecs by using ImageBitmap
       const bmp = await createImageBitmap(px);
@@ -460,19 +665,19 @@ let watermarkEngine = null;
 let videoEngine = null;
 
 const IMG_PRESETS = {
-  new: { gain: 0.6, offsetX: -128, offsetY: -128, sizeScale: 1 },
-  classic: { gain: 1, offsetX: 0, offsetY: 0, sizeScale: 1 }
+  new: { gain: 0.6, offsetX: -128, offsetY: -128, sizeScale: 1, edgeClean: 100 },
+  classic: { gain: 1, offsetX: 0, offsetY: 0, sizeScale: 1, edgeClean: 100 }
 };
 
 const VIDEO_PRESETS = {
-  veo: { gain: 0.6, offsetX: -24, offsetY: -24, sizeScale: 1 },
-  corner: { gain: 0.6, offsetX: 0, offsetY: 0, sizeScale: 1 },
-  sparkle: { gain: 0.6, offsetX: 0, offsetY: 0, sizeScale: 1 }
+  veo: { gain: 0.6, offsetX: -24, offsetY: -24, sizeScale: 1, edgeClean: 100 },
+  corner: { gain: 0.6, offsetX: 0, offsetY: 0, sizeScale: 1, edgeClean: 100 },
+  sparkle: { gain: 0.6, offsetX: 0, offsetY: 0, sizeScale: 1, edgeClean: 100 }
 };
 
 function getAdaptiveImagePreset(presetKey, width = 1536, height = 1536) {
   if (presetKey === 'classic') {
-    return { gain: 1.0, offsetX: 0, offsetY: 0, sizeScale: 1.0 };
+    return { gain: 1.0, offsetX: 0, offsetY: 0, sizeScale: 1.0, edgeClean: 100 };
   }
   if (presetKey === 'flow') {
     const imgBase = getWatermarkInfo(width, height);
@@ -486,7 +691,8 @@ function getAdaptiveImagePreset(presetKey, width = 1536, height = 1536) {
       gain: 0.6,
       offsetX: veoX - imgBase.x,
       offsetY: veoY - imgBase.y,
-      sizeScale: scale
+      sizeScale: scale,
+      edgeClean: 100
     };
   }
   const minDim = Math.min(width, height || width);
@@ -496,13 +702,14 @@ function getAdaptiveImagePreset(presetKey, width = 1536, height = 1536) {
     gain: 0.6,
     offsetX: adaptiveOffset,
     offsetY: adaptiveOffset,
-    sizeScale: 1.0
+    sizeScale: 1.0,
+    edgeClean: 100
   };
 }
 
 function getAdaptiveVideoPreset(presetKey, width = 720, height = 720) {
   if (presetKey === 'corner') {
-    return { gain: 0.6, offsetX: 0, offsetY: 0, sizeScale: 1.0 };
+    return { gain: 0.6, offsetX: 0, offsetY: 0, sizeScale: 1.0, edgeClean: 100 };
   }
   if (presetKey === 'sparkle') {
     const minDim = Math.min(width, height || width);
@@ -519,7 +726,8 @@ function getAdaptiveVideoPreset(presetKey, width = 720, height = 720) {
       gain: 0.6,
       offsetX: Math.max(0, width - m - s) - baseX,
       offsetY: Math.max(0, height - m - s) - baseY,
-      sizeScale: 1.0
+      sizeScale: 1.0,
+      edgeClean: 100
     };
   }
   const minDim = Math.min(width, height || width);
@@ -529,7 +737,8 @@ function getAdaptiveVideoPreset(presetKey, width = 720, height = 720) {
     gain: 0.6,
     offsetX: adaptiveOffset,
     offsetY: adaptiveOffset,
-    sizeScale: 1.0
+    sizeScale: 1.0,
+    edgeClean: 100
   };
 }
 
@@ -553,7 +762,8 @@ function getAlphaTemplateData(bgImg, size) {
   const alphas = new Float32Array(size * size);
   for (let i = 0; i < alphas.length; i++) {
     const o = i * 4;
-    alphas[i] = Math.max(raw[o], raw[o + 1], raw[o + 2]) / 255.0;
+    const maxChan = Math.max(raw[o], raw[o + 1], raw[o + 2]);
+    alphas[i] = maxChan <= 6 ? 0 : (maxChan - 2) / 255.0;
   }
 
   const gradMag = new Float32Array(size * size);
@@ -571,7 +781,7 @@ function getAlphaTemplateData(bgImg, size) {
   return template;
 }
 
-function evaluateCandidateMatch(imageData, width, height, bgImg, box) {
+function evaluateCandidateMatch(imageData, width, height, bgImg, box, fullRes = false) {
   const { x, y, size } = box;
   if (x < 0 || y < 0 || x + size > width || y + size > height || size <= 0) {
     return { score: -1, variance: 0 };
@@ -595,7 +805,7 @@ function evaluateCandidateMatch(imageData, width, height, bgImg, box) {
   let n = 0;
   let nGrad = 0;
 
-  const step = size > 80 ? 2 : 1;
+  const step = fullRes ? 1 : (size > 80 ? 2 : 1);
 
   for (let r = 0; r < size; r += step) {
     const imgRow = y + r;
@@ -699,6 +909,88 @@ function evaluateCandidateMatch(imageData, width, height, bgImg, box) {
   return { score: Math.max(0, fusedScore), variance: varL };
 }
 
+function solveOptimalGain(imageData, width, height, bgImg, box, fallbackGain = 0.6) {
+  const { x, y, size } = box;
+  if (x < 0 || y < 0 || x + size > width || y + size > height || size <= 0) {
+    return fallbackGain;
+  }
+
+  const template = getAlphaTemplateData(bgImg, size);
+  const { alphas } = template;
+  const lumArr = new Float32Array(size * size);
+  let sumBg = 0;
+  let countBg = 0;
+  let hasStar = 0;
+
+  for (let r = 0; r < size; r++) {
+    const imgRow = y + r;
+    for (let col = 0; col < size; col++) {
+      const idx = r * size + col;
+      const imgIdx = (imgRow * width + (x + col)) * 4;
+      const lum = 0.299 * imageData.data[imgIdx] + 0.587 * imageData.data[imgIdx + 1] + 0.114 * imageData.data[imgIdx + 2];
+      lumArr[idx] = lum;
+      const a = alphas[idx];
+      if (a < 0.005) {
+        sumBg += lum;
+        countBg++;
+      } else if (a >= 0.25) {
+        hasStar++;
+      }
+    }
+  }
+
+  if (countBg < 20 || hasStar < 10) return fallbackGain;
+  const bgMean = sumBg / countBg;
+  // On near-pure-white backgrounds, alpha unblending gain is unidentifiable
+  if (bgMean > 246) return fallbackGain;
+
+  const evalGain = (g) => {
+    let sumB = 0, sumA = 0, sumBA = 0, sumA2 = 0, n = 0;
+    let sumCore = 0, nCore = 0;
+    for (let i = 0; i < lumArr.length; i++) {
+      const rawA = alphas[i];
+      if (rawA < 0.015) continue;
+      const alpha = Math.min(0.985, rawA * g);
+      const bHat = Math.max(0, Math.min(255, (lumArr[i] - alpha * 255) / (1.0 - alpha)));
+      sumB += bHat;
+      sumA += rawA;
+      sumBA += bHat * rawA;
+      sumA2 += rawA * rawA;
+      n++;
+      if (rawA >= 0.35) {
+        sumCore += bHat;
+        nCore++;
+      }
+    }
+    if (n < 10 || nCore < 5) return Infinity;
+    const meanB = sumB / n;
+    const meanA = sumA / n;
+    const covBA = (sumBA / n) - (meanB * meanA);
+    const coreDiff = (sumCore / nCore) - bgMean;
+    return Math.abs(covBA) * 4.0 + Math.abs(coreDiff) * 0.6;
+  };
+
+  let bestGain = fallbackGain;
+  let bestErr = Infinity;
+  for (let g = 0.30; g <= 1.35; g += 0.05) {
+    const err = evalGain(g);
+    if (err < bestErr) {
+      bestErr = err;
+      bestGain = g;
+    }
+  }
+  const start = Math.max(0.25, bestGain - 0.06);
+  const end = Math.min(1.45, bestGain + 0.06);
+  for (let g = start; g <= end; g += 0.01) {
+    const err = evalGain(g);
+    if (err < bestErr) {
+      bestErr = err;
+      bestGain = g;
+    }
+  }
+  return Math.round(bestGain * 100) / 100;
+}
+
 function detectWatermarkCandidate(imageData, width, height, bgImg) {
   const minDim = Math.min(width, height);
   const baseRatio = minDim / 1536;
@@ -730,7 +1022,19 @@ function detectWatermarkCandidate(imageData, width, height, bgImg) {
       gain: 1.0,
       prior: 1.04
     },
-    // 3. Fixed Standard (96px watermark regardless of crop/resize)
+    // 3. Google Flow / Veo Frame (Bottom-Right 10% Margin)
+    {
+      presetKey: 'flow',
+      name: 'Google Flow / Veo Frame',
+      baseSize: Math.max(24, Math.min(Math.round(minDim / 15), minDim)),
+      calcPos: (s) => {
+        const m = Math.round(minDim / 10);
+        return { x: Math.max(0, width - m - s), y: Math.max(0, height - m - s) };
+      },
+      gain: 0.6,
+      prior: 1.03
+    },
+    // 4. Fixed Standard (96px watermark regardless of crop/resize)
     {
       presetKey: 'new',
       name: 'Gemini & Nano Banana (Fixed 96px Inset)',
@@ -742,7 +1046,7 @@ function detectWatermarkCandidate(imageData, width, height, bgImg) {
       gain: 0.6,
       prior: 1.02
     },
-    // 4. Fixed 96px Classic Corner
+    // 5. Fixed 96px Classic Corner
     {
       presetKey: 'classic',
       name: 'Classic Corner (Fixed 96px)',
@@ -783,7 +1087,7 @@ function detectWatermarkCandidate(imageData, width, height, bgImg) {
     }
   }
 
-  // Refinement: Joint 2D Position (±16px) and Scale fine-tuning (±10%)
+  // Refinement: Coarse (±16px, step 4) followed by 1px precision pass (±4px, step 1)
   if (bestMatch && bestMatch.score > 0.05) {
     let refinedX = bestMatch.x;
     let refinedY = bestMatch.y;
@@ -817,7 +1121,34 @@ function detectWatermarkCandidate(imageData, width, height, bgImg) {
       }
     }
 
+    // Stage 2: 1-pixel & 1px-size precision refinement (full resolution step=1)
+    const pxBaseX = refinedX;
+    const pxBaseY = refinedY;
+    const pxBaseSize = refinedSize;
+    const pxSizes = [-3, -2, -1, 0, 1, 2, 3]
+      .map(d => Math.max(16, Math.min(Math.min(width, height) - 8, pxBaseSize + d)));
+    for (const testSize of [...new Set(pxSizes)]) {
+      for (let dy = -4; dy <= 4; dy++) {
+        for (let dx = -4; dx <= 4; dx++) {
+          const testX = Math.max(0, Math.min(width - testSize, pxBaseX + dx));
+          const testY = Math.max(0, Math.min(height - testSize, pxBaseY + dy));
+          const { score } = evaluateCandidateMatch(imageData, width, height, bgImg, { x: testX, y: testY, size: testSize }, true);
+          const weightedScore = score * (bestMatch.layout.prior || 1.0);
+
+          if (weightedScore > refinedScore) {
+            refinedScore = weightedScore;
+            refinedX = testX;
+            refinedY = testY;
+            refinedSize = testSize;
+          }
+        }
+      }
+    }
+
     const calculatedScale = Math.round((refinedSize / base.size) * 100) / 100;
+    const optimalGain = refinedScore >= 0.10
+      ? solveOptimalGain(imageData, width, height, bgImg, { x: refinedX, y: refinedY, size: refinedSize }, bestMatch.layout.gain || 0.6)
+      : (bestMatch.layout.gain || 0.6);
 
     return {
       matchFound: refinedScore >= 0.10,
@@ -827,7 +1158,7 @@ function detectWatermarkCandidate(imageData, width, height, bgImg) {
       offsetX: refinedX - base.x,
       offsetY: refinedY - base.y,
       sizeScale: Math.max(0.5, Math.min(2.5, calculatedScale)),
-      gain: bestMatch.layout.gain || 0.6,
+      gain: optimalGain,
     };
   }
 
@@ -962,7 +1293,34 @@ function detectVideoWatermarkCandidate(imageData, width, height, bgImg) {
       }
     }
 
+    // Stage 2: 1-pixel & 1px-size precision refinement (full resolution step=1)
+    const pxBaseX = refinedX;
+    const pxBaseY = refinedY;
+    const pxBaseSize = refinedSize;
+    const pxSizes = [-2, -1, 0, 1, 2]
+      .map(d => Math.max(16, Math.min(Math.min(width, height) - 8, pxBaseSize + d)));
+    for (const testSize of [...new Set(pxSizes)]) {
+      for (let dy = -4; dy <= 4; dy++) {
+        for (let dx = -4; dx <= 4; dx++) {
+          const testX = Math.max(0, Math.min(width - testSize, pxBaseX + dx));
+          const testY = Math.max(0, Math.min(height - testSize, pxBaseY + dy));
+          const { score } = evaluateCandidateMatch(imageData, width, height, bgImg, { x: testX, y: testY, size: testSize }, true);
+          const weightedScore = score * (bestMatch.layout.prior || 1.0);
+
+          if (weightedScore > refinedScore) {
+            refinedScore = weightedScore;
+            refinedX = testX;
+            refinedY = testY;
+            refinedSize = testSize;
+          }
+        }
+      }
+    }
+
     const calculatedScale = Math.round((refinedSize / veoBase.size) * 100) / 100;
+    const optimalGain = refinedScore >= 0.08
+      ? solveOptimalGain(imageData, width, height, bgImg, { x: refinedX, y: refinedY, size: refinedSize }, bestMatch.layout.gain || 0.6)
+      : (bestMatch.layout.gain || 0.6);
 
     return {
       matchFound: refinedScore >= 0.08,
@@ -972,7 +1330,7 @@ function detectVideoWatermarkCandidate(imageData, width, height, bgImg) {
       offsetX: refinedX - baseX,
       offsetY: refinedY - baseY,
       sizeScale: Math.max(0.5, Math.min(2.5, calculatedScale)),
-      gain: bestMatch.layout.gain || 0.6,
+      gain: optimalGain,
     };
   }
 
@@ -1476,11 +1834,13 @@ function initImageRemover() {
   const sliderScale = document.getElementById('slider-img-scale');
   const sliderOffsetX = document.getElementById('slider-img-offset-x');
   const sliderOffsetY = document.getElementById('slider-img-offset-y');
+  const sliderEdgeClean = document.getElementById('slider-img-edge-clean');
 
   const lblGain = document.getElementById('lbl-img-gain');
   const lblScale = document.getElementById('lbl-img-scale');
   const lblOffsetX = document.getElementById('lbl-img-offset-x');
   const lblOffsetY = document.getElementById('lbl-img-offset-y');
+  const lblEdgeClean = document.getElementById('lbl-img-edge-clean');
 
   const btnRedetect = document.getElementById('btn-img-redetect');
   const btnResetSliders = document.getElementById('btn-img-reset-sliders');
@@ -1528,6 +1888,7 @@ function initImageRemover() {
     if (lblScale) lblScale.textContent = `${settings.sizeScale.toFixed(2)}x`;
     if (lblOffsetX) lblOffsetX.textContent = `${settings.offsetX}px`;
     if (lblOffsetY) lblOffsetY.textContent = `${settings.offsetY}px`;
+    if (lblEdgeClean) lblEdgeClean.textContent = `${settings.edgeClean ?? 100}%`;
   }
 
   function updateDetectBadge(item) {
@@ -1652,6 +2013,7 @@ function initImageRemover() {
     }
     if (sliderGain) sliderGain.value = item.settings.gain;
     if (sliderScale) sliderScale.value = item.settings.sizeScale;
+    if (sliderEdgeClean) sliderEdgeClean.value = item.settings.edgeClean ?? 100;
 
     document.querySelectorAll('#panel-image .btn-preset[data-preset]').forEach(b => {
       b.classList.toggle('active', b.dataset.preset === item.presetKey);
@@ -1759,7 +2121,8 @@ function initImageRemover() {
       gain: detected.gain,
       offsetX: detected.offsetX,
       offsetY: detected.offsetY,
-      sizeScale: detected.sizeScale
+      sizeScale: detected.sizeScale,
+      edgeClean: item.settings.edgeClean ?? 100
     };
     if (item.status === 'done') item.status = 'ready';
     selectItem(item.id);
@@ -1783,6 +2146,7 @@ function initImageRemover() {
   bindSlider(sliderScale, 'sizeScale', true);
   bindSlider(sliderOffsetX, 'offsetX', false);
   bindSlider(sliderOffsetY, 'offsetY', false);
+  bindSlider(sliderEdgeClean, 'edgeClean', false);
 
   chkGuideBox?.addEventListener('change', renderActiveTuner);
 
@@ -1795,7 +2159,8 @@ function initImageRemover() {
         gain: item.detected.gain,
         offsetX: item.detected.offsetX,
         offsetY: item.detected.offsetY,
-        sizeScale: item.detected.sizeScale
+        sizeScale: item.detected.sizeScale,
+        edgeClean: 100
       };
     } else {
       item.presetKey = 'new';
@@ -1905,7 +2270,8 @@ function initImageRemover() {
             gain: detected.gain,
             offsetX: detected.offsetX,
             offsetY: detected.offsetY,
-            sizeScale: detected.sizeScale
+            sizeScale: detected.sizeScale,
+            edgeClean: 100
           };
 
           const item = {
@@ -2155,11 +2521,13 @@ function initVideoRemover() {
   const sliderScale = document.getElementById('slider-video-scale');
   const sliderOffsetX = document.getElementById('slider-video-offset-x');
   const sliderOffsetY = document.getElementById('slider-video-offset-y');
+  const sliderEdgeClean = document.getElementById('slider-video-edge-clean');
 
   const lblGain = document.getElementById('lbl-video-gain');
   const lblScale = document.getElementById('lbl-video-scale');
   const lblOffsetX = document.getElementById('lbl-video-offset-x');
   const lblOffsetY = document.getElementById('lbl-video-offset-y');
+  const lblEdgeClean = document.getElementById('lbl-video-edge-clean');
 
   const btnRedetect = document.getElementById('btn-video-redetect');
   const btnResetSliders = document.getElementById('btn-video-reset-sliders');
@@ -2211,6 +2579,7 @@ function initVideoRemover() {
     if (lblScale) lblScale.textContent = `${settings.sizeScale.toFixed(2)}x`;
     if (lblOffsetX) lblOffsetX.textContent = `${settings.offsetX}px`;
     if (lblOffsetY) lblOffsetY.textContent = `${settings.offsetY}px`;
+    if (lblEdgeClean) lblEdgeClean.textContent = `${settings.edgeClean ?? 100}%`;
   }
 
   function updateDetectBadge(item) {
@@ -2334,6 +2703,7 @@ function initVideoRemover() {
     }
     if (sliderGain) sliderGain.value = item.settings.gain;
     if (sliderScale) sliderScale.value = item.settings.sizeScale;
+    if (sliderEdgeClean) sliderEdgeClean.value = item.settings.edgeClean ?? 100;
 
     document.querySelectorAll('#panel-video .btn-preset[data-preset]').forEach(b => {
       b.classList.toggle('active', b.dataset.preset === item.presetKey);
@@ -2441,7 +2811,8 @@ function initVideoRemover() {
       gain: detected.gain,
       offsetX: detected.offsetX,
       offsetY: detected.offsetY,
-      sizeScale: detected.sizeScale
+      sizeScale: detected.sizeScale,
+      edgeClean: item.settings.edgeClean ?? 100
     };
     if (item.status === 'done') item.status = 'ready';
     selectItem(item.id);
@@ -2465,6 +2836,7 @@ function initVideoRemover() {
   bindSlider(sliderScale, 'sizeScale', true);
   bindSlider(sliderOffsetX, 'offsetX', false);
   bindSlider(sliderOffsetY, 'offsetY', false);
+  bindSlider(sliderEdgeClean, 'edgeClean', false);
 
   chkGuideBox?.addEventListener('change', renderActiveTuner);
 
@@ -2477,7 +2849,8 @@ function initVideoRemover() {
         gain: item.detected.gain,
         offsetX: item.detected.offsetX,
         offsetY: item.detected.offsetY,
-        sizeScale: item.detected.sizeScale
+        sizeScale: item.detected.sizeScale,
+        edgeClean: 100
       };
     } else {
       item.presetKey = 'veo';
@@ -2705,7 +3078,8 @@ function initVideoRemover() {
               gain: detected.gain,
               offsetX: detected.offsetX,
               offsetY: detected.offsetY,
-              sizeScale: detected.sizeScale
+              sizeScale: detected.sizeScale,
+              edgeClean: 100
             },
             status: 'ready',
             originalUrl: URL.createObjectURL(file),
